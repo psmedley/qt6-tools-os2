@@ -22,7 +22,7 @@ private:
 void tst_QtDiag::initTestCase()
 {
     QString binary = QLibraryInfo::path(QLibraryInfo::BinariesPath) + QStringLiteral("/qtdiag");
-#  ifdef Q_OS_DOSLIKE
+#  ifdef Q_OS_WIN
     binary += QStringLiteral(".exe");
 #  endif
     const QFileInfo fi(binary);

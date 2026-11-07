@@ -10,6 +10,8 @@
 #include "messagemodel.h"
 #include "finddialog.h"
 
+#include <QtCore/private/qconfig_p.h>
+
 #include <QtCore/QHash>
 #include <QtCore/QMap>
 #include <QtCore/QLocale>
@@ -24,7 +26,6 @@ class QDialog;
 class QLabel;
 class QMenu;
 class QPrinter;
-class QProcess;
 class QIcon;
 class QSortFilterProxyModel;
 class QStackedWidget;
@@ -34,13 +35,21 @@ class QTreeView;
 class BatchTranslationDialog;
 class ErrorsView;
 class FocusWatcher;
-class FormPreviewView;
+class HelpClient;
+class UiFormPreviewView;
+#ifndef Q_OS_WASM
+class QmlFormPreviewView;
+#endif // Q_OS_WASM
 class MessageEditor;
 class PhraseView;
 class SourceCodeView;
 class Statistics;
 class TranslateDialog;
 class TranslationSettingsDialog;
+class SortedGroupsModel;
+class MachineTranslationDialog;
+
+enum class HelpClientType : quint8;
 
 class MainWindow : public QMainWindow
 {
@@ -49,14 +58,12 @@ public:
     enum {PhraseCloseMenu, PhraseEditMenu, PhrasePrintMenu};
     enum FindDirection {FindNext, FindPrev};
 
-    MainWindow();
+    explicit MainWindow(HelpClientType helpClientType);
     ~MainWindow();
 
-    bool openFiles(const QStringList &names, bool readWrite = true);
-    static QString friendlyString(const QString &str);
+    bool openFiles(const QStringList &names);
 
-public slots:
-    void updateViewMenu();
+    static QString description();
 
 protected:
     void readConfig();
@@ -79,7 +86,6 @@ private slots:
     void releaseAll();
     void release();
     void releaseAs();
-    void print();
     void closeFile();
     bool closeAll();
     void showTranslateDialog();
@@ -91,7 +97,6 @@ private slots:
     void openPhraseBook();
     void closePhraseBook(QAction *action);
     void editPhraseBook(QAction *action);
-    void printPhraseBook(QAction *action);
     void addToPhraseBook();
     void manual();
     void resetSorting();
@@ -116,30 +121,45 @@ private slots:
     void updateCaption();
     void updateLatestModel(const QModelIndex &index);
     void selectedContextChanged(const QModelIndex &sortedIndex, const QModelIndex &oldIndex);
+    void selectedLabelChanged(const QModelIndex &sortedIndex, const QModelIndex &oldIndex);
     void selectedMessageChanged(const QModelIndex &sortedIndex, const QModelIndex &oldIndex);
     void setCurrentMessageFromGuess(int modelIndex, const Candidate &tm);
+    void contextAndLabelTabChanged();
 
     // To synchronize from the message editor to the model ...
     void updateTranslation(const QStringList &translations);
     void updateTranslatorComment(const QString &comment);
 
+    void updateVisibleColumns();
     void updateActiveModel(int);
     void refreshItemViews();
     void toggleFinished(const QModelIndex &index);
+    void openMachineTranslateDialog();
     void prevUnfinished();
     void nextUnfinished();
     void findNext(const QString &text, DataModel::FindLocation where,
                   FindDialog::FindOptions options, int statusFilter);
     void revalidate();
-    void toggleStatistics();
+    void showStatistics();
+#ifndef Q_OS_WASM
+    void toggleQmlPreview();
+#endif // Q_OS_WASM
     void toggleVisualizeWhitespace();
     void onWhatsThis();
     void updatePhraseDicts();
     void updatePhraseDict(int model);
 
+#if QT_CONFIG(printsupport)
+    void print();
+    void printPhraseBook(QAction *action);
+#endif
+
 private:
-    QModelIndex nextContext(const QModelIndex &index) const;
-    QModelIndex prevContext(const QModelIndex &index) const;
+
+    friend class SortedGroupsModel;
+    QModelIndex nextGroup(const QModelIndex &index) const;
+    QModelIndex prevGroup(const QModelIndex &index) const;
+    QModelIndex firstMessage() const;
     QModelIndex nextMessage(const QModelIndex &currentIndex, bool checkUnfinished = false) const;
     QModelIndex prevMessage(const QModelIndex &currentIndex, bool checkUnfinished = false) const;
     bool doNext(bool checkUnfinished);
@@ -154,14 +174,13 @@ private:
     void setCurrentMessage(const QModelIndex &index);
     void setCurrentMessage(const QModelIndex &index, int model);
     QModelIndex setMessageViewRoot(const QModelIndex &index);
-    QModelIndex currentContextIndex() const;
     QModelIndex currentMessageIndex() const;
     PhraseBook *doOpenPhraseBook(const QString &name);
     bool isPhraseBookOpen(const QString &name);
     bool savePhraseBook(QString *name, PhraseBook &pb);
     bool maybeSavePhraseBook(PhraseBook *phraseBook);
     bool maybeSavePhraseBooks();
-    QStringList pickTranslationFiles();
+    void pickTranslationFiles();
     void doShowTranslationSettings(int model);
     void doUpdateLatestModel(int model);
     void updateSourceView(int model, MessageItem *item);
@@ -170,25 +189,39 @@ private:
     void releaseInternal(int model);
     void saveInternal(int model);
 
+#if QT_CONFIG(printsupport)
     QPrinter *printer();
+#endif
 
     // FIXME: move to DataModel
     void updateDanger(const MultiDataIndex &index, bool verbose);
-
+    void updateIcons();
     bool searchItem(DataModel::FindLocation where, const QString &searchWhat);
 
-    QProcess *m_assistantProcess;
+    std::unique_ptr<HelpClient> m_helpClient;
+
     QTreeView *m_contextView;
+    QTreeView *m_labelView;
     QTreeView *m_messageView;
     MultiDataModel *m_dataModel;
-    MessageModel *m_messageModel;
+    MessageModel *m_idBasedMessageModel;
+    MessageModel *m_textBasedMessageModel;
+    MessageModel *m_activeMessageModel;
     QSortFilterProxyModel *m_sortedContextsModel;
-    QSortFilterProxyModel *m_sortedMessagesModel;
+    QSortFilterProxyModel *m_sortedLabelsModel;
+    QSortFilterProxyModel *m_activeSortedGroupsModel;
+    QSortFilterProxyModel *m_sortedIdBasedMessagesModel;
+    QSortFilterProxyModel *m_sortedTextBasedMessagesModel;
+    QSortFilterProxyModel *m_activeSortedMessagesModel;
     MessageEditor *m_messageEditor;
     PhraseView *m_phraseView;
     QStackedWidget *m_sourceAndFormView;
+    QTabWidget *m_contextAndLabelView;
     SourceCodeView *m_sourceCodeView;
-    FormPreviewView *m_formPreviewView;
+    UiFormPreviewView *m_uiFormPreviewView;
+#ifndef Q_OS_WASM
+    QmlFormPreviewView *m_qmlFormPreviewView;
+#endif // Q_OS_WASM
     ErrorsView *m_errorsView;
     QLabel *m_progressLabel;
     QLabel *m_modifiedLabel;
@@ -198,7 +231,9 @@ private:
     QList<QHash<QString, QList<Phrase *> > > m_phraseDict;
     QList<PhraseBook *> m_phraseBooks;
     QMap<QAction *, PhraseBook *> m_phraseBookMenu[3];
-    QPrinter *m_printer;
+#if QT_CONFIG(printsupport)
+    QPrinter *m_printer = nullptr;
+#endif
 
     FindDialog *m_findDialog;
     QString m_findText;
@@ -209,18 +244,18 @@ private:
     TranslateDialog *m_translateDialog;
     QString m_latestFindText;
     int m_latestCaseSensitivity;
-    int m_remainingCount;
+    QModelIndex m_searchIndex;
     int m_hitCount;
 
     BatchTranslationDialog *m_batchTranslateDialog;
     TranslationSettingsDialog *m_translationSettingsDialog;
 
     bool m_settingCurrentMessage;
+    std::optional<TranslationType> m_activeTranslationType;
     int m_fileActiveModel;
     int m_editActiveModel;
     MultiDataIndex m_currentIndex;
-
-    QDockWidget *m_contextDock;
+    QDockWidget *m_contextAndLabelDock;
     QDockWidget *m_messagesDock;
     QDockWidget *m_phrasesDock;
     QDockWidget *m_sourceAndFormDock;
@@ -229,6 +264,11 @@ private:
     Ui::MainWindow m_ui;    // menus and actions
     Statistics *m_statistics;
     RecentFiles m_recentFiles;
+    MachineTranslationDialog *m_machineTranslationDialog = 0;
+    bool m_globalReadWrite = true;
+#ifdef Q_OS_WASM
+    QMap<QString, QString> m_wasmFileMap;
+#endif // Q_OS_WASM
 };
 
 QT_END_NAMESPACE

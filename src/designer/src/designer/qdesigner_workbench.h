@@ -1,5 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only WITH Qt-GPL-exception-1.0
+// Qt-Security score:significant reason:default
 
 #ifndef QDESIGNER_WORKBENCH_H
 #define QDESIGNER_WORKBENCH_H
@@ -37,12 +38,14 @@ class QDesignerFormWindowInterface;
 class QDesignerFormWindowManagerInterface;
 class QDesignerIntegration;
 
+struct Options;
+
 class QDesignerWorkbench: public QObject
 {
     Q_OBJECT
 
 public:
-    explicit QDesignerWorkbench(const QStringList &pluginPaths);
+    explicit QDesignerWorkbench(const Options &options);
     ~QDesignerWorkbench() override;
 
     UIMode mode() const;

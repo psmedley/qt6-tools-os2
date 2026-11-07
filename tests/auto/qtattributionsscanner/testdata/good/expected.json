@@ -12,6 +12,7 @@
         "LicenseFile": "",
         "LicenseId": "",
         "Name": "Test",
+        "Origin": "InSource",
         "PURL": [],
         "PackageComment": "",
         "Path": "%{PWD}/chromium",
@@ -25,13 +26,13 @@
     },
     {
         "CPE": [
-            "cpe:2.3:a:qt:qt:test-version:*:*:*:*:*:*:*",
-            "cpe:2.3:a:qt:qtbase:test-version:*:*:*:*:*:*:*"
+            "cpe:2.3:a:qt:qt:1.0:*:*:*:*:*:*:*",
+            "cpe:2.3:a:qt:qtbase:1.0:*:*:*:*:*:*:*"
         ],
         "Copyright": "Copyright",
         "CopyrightFile": "",
         "Description": "Multi\nLine\nDescription",
-        "DownloadLocation": "www.qt.io/1.0",
+        "DownloadLocation": "www.qt.io/1.0/qt-1-0",
         "Files": "",
         "Homepage": "www.qt.io",
         "Id": "complete",
@@ -39,9 +40,10 @@
         "LicenseFile": "%{PWD}/complete/../../../../../../LICENSES/BSD-3-Clause.txt",
         "LicenseId": "xxx",
         "Name": "Complete",
+        "Origin": "Provisioned",
         "PURL": [
-            "pkg:github/qt/qt@test-version",
-            "pkg:github/qt/qtbase@test-version"
+            "pkg:github/qt/qt@1.0",
+            "pkg:github/qt/qtbase@1.0"
         ],
         "PackageComment": "just a test package",
         "Path": "%{PWD}/complete",
@@ -66,6 +68,7 @@
         "LicenseFile": "%{LICENSES_DIR}/BSD-3-Clause.txt",
         "LicenseId": "BSD-3-Clause",
         "Name": "LicensesDir",
+        "Origin": "InSource",
         "PURL": [],
         "PackageComment": "",
         "Path": "%{PWD}/licenses-dir",
@@ -93,6 +96,7 @@
         ],
         "LicenseId":"Id1 AND Id2",
         "Name":"Local Test",
+        "Origin":"InSource",
         "PURL":[],
         "PackageComment":"",
         "Path":"%{PWD}/local_license",
@@ -115,6 +119,7 @@
         "LicenseFile": "",
         "LicenseId": "",
         "Name": "Minimal",
+        "Origin": "InSource",
         "PURL": ["pkg:github/qt/qtbase@test-version"],
         "PackageComment": "",
         "Path": "%{PWD}/minimal",
@@ -137,11 +142,12 @@
         "Id": "variants",
         "License": "License",
         "LicenseFiles": [
-            "%{PWD}/variants/LICENSE1.txt",
-            "%{PWD}/variants/LICENSE2.txt"
+            "%{PWD}/variants/LICENSE.1.txt",
+            "%{PWD}/variants/LICENSE.2.txt"
         ],
         "LicenseId": "",
         "Name": "Variants Test",
+        "Origin": "InSource",
         "PURL": [],
         "PackageComment": "",
         "Path": "%{PWD}/variants",

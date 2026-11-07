@@ -8,9 +8,12 @@
 #include "config.h"
 #include "enumnode.h"
 #include "functionnode.h"
-#include "generator.h"
-#include "utilities.h"
+#include "genustypes.h"
+#include "inclusionfilter.h"
+#include "inclusionpolicy.h"
 #include "namespacenode.h"
+#include "node.h"
+#include "qdoclogging.h"
 #include "qmlpropertynode.h"
 #include "qmltypenode.h"
 #include "sharedcommentnode.h"
@@ -18,130 +21,135 @@
 #include "variablenode.h"
 
 #include <QtCore/qobjectdefs.h>
+#include <QtCore/qset.h>
 
 QT_BEGIN_NAMESPACE
 
-QList<Section> Sections::s_stdSummarySections {
-    { "Namespaces",       "namespace",       "namespaces",       "", Section::Summary },
-    { "Classes",          "class",           "classes",          "", Section::Summary },
-    { "Types",            "type",            "types",            "", Section::Summary },
-    { "Variables",        "variable",        "variables",        "", Section::Summary },
-    { "Static Variables", "static variable", "static variables", "", Section::Summary },
-    { "Functions",        "function",        "functions",        "", Section::Summary },
-    { "Macros",           "macro",           "macros",           "", Section::Summary },
-};
+using namespace Qt::StringLiterals;
 
-QList<Section> Sections::s_stdDetailsSections {
-    { "Namespaces",             "namespace",       "namespaces",       "nmspace", Section::Details },
-    { "Classes",                "class",           "classes",          "classes", Section::Details },
-    { "Type Documentation",     "type",            "types",            "types",   Section::Details },
-    { "Variable Documentation", "variable",        "variables",        "vars",    Section::Details },
-    { "Static Variables",       "static variable", "static variables", QString(), Section::Details },
-    { "Function Documentation", "function",        "functions",        "func",    Section::Details },
-    { "Macro Documentation",    "macro",           "macros",           "macros",  Section::Details },
-};
+namespace {
 
-QList<Section> Sections::s_stdCppClassSummarySections {
-    { "Public Types",             "public type",             "public types",             "", Section::Summary },
-    { "Properties",               "property",                "properties",               "", Section::Summary },
-    { "Public Functions",         "public function",         "public functions",         "", Section::Summary },
-    { "Public Slots",             "public slot",             "public slots",             "", Section::Summary },
-    { "Signals",                  "signal",                  "signals",                  "", Section::Summary },
-    { "Public Variables",         "public variable",         "public variables",         "", Section::Summary },
-    { "Static Public Members",    "static public member",    "static public members",    "", Section::Summary },
-    { "Protected Types",          "protected type",          "protected types",          "", Section::Summary },
-    { "Protected Functions",      "protected function",      "protected functions",      "", Section::Summary },
-    { "Protected Slots",          "protected slot",          "protected slots",          "", Section::Summary },
-    { "Protected Variables",      "protected type",          "protected variables",      "", Section::Summary },
-    { "Static Protected Members", "static protected member", "static protected members", "", Section::Summary },
-    { "Private Types",            "private type",            "private types",            "", Section::Summary },
-    { "Private Functions",        "private function",        "private functions",        "", Section::Summary },
-    { "Private Slots",            "private slot",            "private slots",            "", Section::Summary },
-    { "Static Private Members",   "static private member",   "static private members",   "", Section::Summary },
-    { "Related Non-Members",      "related non-member",      "related non-members",      "", Section::Summary },
-    { "Macros",                   "macro",                   "macros",                   "", Section::Summary },
-};
+SectionVector makeStdSummarySections()
+{
+    return {
+        { "Namespaces"_L1,       "namespace"_L1,       "namespaces"_L1,       ""_L1, Section::Summary },
+        { "Classes"_L1,          "class"_L1,           "classes"_L1,          ""_L1, Section::Summary },
+        { "Types"_L1,            "type"_L1,            "types"_L1,            ""_L1, Section::Summary },
+        { "Variables"_L1,        "variable"_L1,        "variables"_L1,        ""_L1, Section::Summary },
+        { "Static Variables"_L1, "static variable"_L1, "static variables"_L1, ""_L1, Section::Summary },
+        { "Functions"_L1,        "function"_L1,        "functions"_L1,        ""_L1, Section::Summary },
+        { "Macros"_L1,           "macro"_L1,           "macros"_L1,           ""_L1, Section::Summary },
+    };
+}
 
-QList<Section> Sections::s_stdCppClassDetailsSections {
-    { "Member Type Documentation",     "member", "members", "types",     Section::Details },
-    { "Property Documentation",        "member", "members", "prop",      Section::Details },
-    { "Member Function Documentation", "member", "members", "func",      Section::Details },
-    { "Member Variable Documentation", "member", "members", "vars",      Section::Details },
-    { "Related Non-Members",           "member", "members", "relnonmem", Section::Details },
-    { "Macro Documentation",           "member", "members", "macros",    Section::Details },
-};
+SectionVector makeStdDetailsSections()
+{
+    return {
+        { "Namespaces"_L1,             "namespace"_L1,       "namespaces"_L1,       "nmspace"_L1, Section::Details },
+        { "Classes"_L1,                "class"_L1,           "classes"_L1,          "classes"_L1, Section::Details },
+        { "Type Documentation"_L1,     "type"_L1,            "types"_L1,            "types"_L1,   Section::Details },
+        { "Variable Documentation"_L1, "variable"_L1,        "variables"_L1,        "vars"_L1,    Section::Details },
+        { "Static Variables"_L1,       "static variable"_L1, "static variables"_L1, ""_L1,        Section::Details },
+        { "Function Documentation"_L1, "function"_L1,        "functions"_L1,        "func"_L1,    Section::Details },
+        { "Macro Documentation"_L1,    "macro"_L1,           "macros"_L1,           "macros"_L1,  Section::Details },
+    };
+}
 
-QList<Section> Sections::s_stdQmlTypeSummarySections {
-    { "Properties",          "property",          "properties",          "", Section::Summary },
-    { "Attached Properties", "attached property", "attached properties", "", Section::Summary },
-    { "Signals",             "signal",            "signals",             "", Section::Summary },
-    { "Signal Handlers",     "signal handler",    "signal handlers",     "", Section::Summary },
-    { "Attached Signals",    "attached signal",   "attached signals",    "", Section::Summary },
-    { "Methods",             "method",            "methods",             "", Section::Summary },
-    { "Attached Methods",    "attached method",   "attached methods",    "", Section::Summary },
-};
+SectionVector makeCppClassSummarySections()
+{
+    return {
+        { "Public Types"_L1,             "public type"_L1,             "public types"_L1,             ""_L1, Section::Summary },
+        { "Properties"_L1,               "property"_L1,                "properties"_L1,               ""_L1, Section::Summary },
+        { "Public Functions"_L1,         "public function"_L1,         "public functions"_L1,         ""_L1, Section::Summary },
+        { "Public Slots"_L1,             "public slot"_L1,             "public slots"_L1,             ""_L1, Section::Summary },
+        { "Signals"_L1,                  "signal"_L1,                  "signals"_L1,                  ""_L1, Section::Summary },
+        { "Public Variables"_L1,         "public variable"_L1,         "public variables"_L1,         ""_L1, Section::Summary },
+        { "Static Public Members"_L1,    "static public member"_L1,    "static public members"_L1,    ""_L1, Section::Summary },
+        { "Protected Types"_L1,          "protected type"_L1,          "protected types"_L1,          ""_L1, Section::Summary },
+        { "Protected Functions"_L1,      "protected function"_L1,      "protected functions"_L1,      ""_L1, Section::Summary },
+        { "Protected Slots"_L1,          "protected slot"_L1,          "protected slots"_L1,          ""_L1, Section::Summary },
+        { "Protected Variables"_L1,      "protected type"_L1,          "protected variables"_L1,      ""_L1, Section::Summary },
+        { "Static Protected Members"_L1, "static protected member"_L1, "static protected members"_L1, ""_L1, Section::Summary },
+        { "Private Types"_L1,            "private type"_L1,            "private types"_L1,            ""_L1, Section::Summary },
+        { "Private Functions"_L1,        "private function"_L1,        "private functions"_L1,        ""_L1, Section::Summary },
+        { "Private Slots"_L1,            "private slot"_L1,            "private slots"_L1,            ""_L1, Section::Summary },
+        { "Private Variables"_L1,        "private variable"_L1,        "private variables"_L1,        ""_L1, Section::Summary },
+        { "Static Private Members"_L1,   "static private member"_L1,   "static private members"_L1,   ""_L1, Section::Summary },
+        { "Related Non-Members"_L1,      "related non-member"_L1,      "related non-members"_L1,      ""_L1, Section::Summary },
+        { "Macros"_L1,                   "macro"_L1,                   "macros"_L1,                   ""_L1, Section::Summary },
+    };
+}
 
-QList<Section> Sections::s_stdQmlTypeDetailsSections {
-    { "Property Documentation",          "member",         "members",         "qmlprop",    Section::Details },
-    { "Attached Property Documentation", "member",         "members",         "qmlattprop", Section::Details },
-    { "Signal Documentation",            "signal",         "signals",         "qmlsig",     Section::Details },
-    { "Signal Handler Documentation",    "signal handler", "signal handlers", "qmlsighan",  Section::Details },
-    { "Attached Signal Documentation",   "signal",         "signals",         "qmlattsig",  Section::Details },
-    { "Method Documentation",            "member",         "members",         "qmlmeth",    Section::Details },
-    { "Attached Method Documentation",   "member",         "members",         "qmlattmeth", Section::Details },
-};
+SectionVector makeCppClassDetailsSections()
+{
+    return {
+        { "Member Type Documentation"_L1,     "member"_L1, "members"_L1, "types"_L1,     Section::Details },
+        { "Property Documentation"_L1,        "member"_L1, "members"_L1, "prop"_L1,      Section::Details },
+        { "Member Function Documentation"_L1, "member"_L1, "members"_L1, "func"_L1,      Section::Details },
+        { "Member Variable Documentation"_L1, "member"_L1, "members"_L1, "vars"_L1,      Section::Details },
+        { "Related Non-Members"_L1,           "member"_L1, "members"_L1, "relnonmem"_L1, Section::Details },
+        { "Macro Documentation"_L1,           "member"_L1, "members"_L1, "macros"_L1,    Section::Details },
+    };
+}
 
-QList<Section> Sections::s_sinceSections {
-    { "New Namespaces",              "", "", "", Section::Details },
-    { "New Classes",                 "", "", "", Section::Details },
-    { "New Member Functions",        "", "", "", Section::Details },
-    { "New Functions in Namespaces", "", "", "", Section::Details },
-    { "New Global Functions",        "", "", "", Section::Details },
-    { "New Macros",                  "", "", "", Section::Details },
-    { "New Enum Types",              "", "", "", Section::Details },
-    { "New Enum Values",             "", "", "", Section::Details },
-    { "New Type Aliases",            "", "", "", Section::Details },
-    { "New Properties",              "", "", "", Section::Details },
-    { "New Variables",               "", "", "", Section::Details },
-    { "New QML Types",               "", "", "", Section::Details },
-    { "New QML Properties",          "", "", "", Section::Details },
-    { "New QML Signals",             "", "", "", Section::Details },
-    { "New QML Signal Handlers",     "", "", "", Section::Details },
-    { "New QML Methods",             "", "", "", Section::Details },
-};
+SectionVector makeQmlTypeSummarySections()
+{
+    return {
+        { "Enumerations"_L1,        "enumeration"_L1,       "enumerations"_L1,        ""_L1, Section::Summary },
+        { "Properties"_L1,          "property"_L1,          "properties"_L1,          ""_L1, Section::Summary },
+        { "Attached Properties"_L1, "attached property"_L1, "attached properties"_L1, ""_L1, Section::Summary },
+        { "Signals"_L1,             "signal"_L1,            "signals"_L1,             ""_L1, Section::Summary },
+        { "Signal Handlers"_L1,     "signal handler"_L1,    "signal handlers"_L1,     ""_L1, Section::Summary },
+        { "Attached Signals"_L1,    "attached signal"_L1,   "attached signals"_L1,    ""_L1, Section::Summary },
+        { "Methods"_L1,             "method"_L1,            "methods"_L1,             ""_L1, Section::Summary },
+        { "Attached Methods"_L1,    "attached method"_L1,   "attached methods"_L1,    ""_L1, Section::Summary },
+    };
+}
 
-QList<Section> Sections::s_allMembers{ { "", "member", "members", "", Section::AllMembers } };
+SectionVector makeQmlTypeDetailsSections()
+{
+    return {
+        { "Enumeration Documentation"_L1,       "member"_L1,         "members"_L1,         "qmlenum"_L1,    Section::Details },
+        { "Property Documentation"_L1,          "member"_L1,         "members"_L1,         "qmlprop"_L1,    Section::Details },
+        { "Attached Property Documentation"_L1, "member"_L1,         "members"_L1,         "qmlattprop"_L1, Section::Details },
+        { "Signal Documentation"_L1,            "signal"_L1,         "signals"_L1,         "qmlsig"_L1,     Section::Details },
+        { "Signal Handler Documentation"_L1,    "signal handler"_L1, "signal handlers"_L1, "qmlsighan"_L1,  Section::Details },
+        { "Attached Signal Documentation"_L1,   "signal"_L1,         "signals"_L1,         "qmlattsig"_L1,  Section::Details },
+        { "Method Documentation"_L1,            "member"_L1,         "members"_L1,         "qmlmeth"_L1,    Section::Details },
+        { "Attached Method Documentation"_L1,   "member"_L1,         "members"_L1,         "qmlattmeth"_L1, Section::Details },
+    };
+}
+
+SectionVector makeSinceSections()
+{
+    return {
+        { "New Namespaces"_L1,              ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Classes"_L1,                 ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Member Functions"_L1,        ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Functions in Namespaces"_L1, ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Global Functions"_L1,        ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Macros"_L1,                  ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Enum Types"_L1,              ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Enum Values"_L1,             ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Type Aliases"_L1,            ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Properties"_L1,              ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Variables"_L1,               ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New Concepts"_L1,                ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Types"_L1,               ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Enumeration Types"_L1,   ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Properties"_L1,          ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Signals"_L1,             ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Signal Handlers"_L1,     ""_L1, ""_L1, ""_L1, Section::Details },
+        { "New QML Methods"_L1,             ""_L1, ""_L1, ""_L1, Section::Details },
+    };
+}
+
+} // anonymous namespace
 
 /*!
   \class Section
   \brief A class for containing the elements of one documentation section
  */
-
-/*!
-  The destructor must delete the members of collections
-  when the members are allocated on the heap.
- */
-Section::~Section()
-{
-    clear();
-}
-
-/*!
-  A Section is now an element in a static vector, so we
-  don't have to repeatedly construct and destroy them. But
-  we do need to clear them before each call to build the
-  sections for a C++ or QML entity.
- */
-void Section::clear()
-{
-    m_reimplementedMemberMap.clear();
-    m_members.clear();
-    m_obsoleteMembers.clear();
-    m_reimplementedMembers.clear();
-    m_inheritedMembers.clear();
-    m_classNodesList.clear();
-    m_aggregate = nullptr;
-}
 
 /*!
   Construct a name for the \a node that can be used for sorting
@@ -167,7 +175,7 @@ QString sortName(const Node *node)
     if (node->isClassNode())
         return QLatin1Char('A') + nodeName;
 
-    if (node->isFunction(Node::CPP)) {
+    if (node->isFunction(Genus::CPP)) {
         const auto *fn = static_cast<const FunctionNode *>(node);
 
         QString sortNo;
@@ -188,7 +196,7 @@ QString sortName(const Node *node)
         return sortNo + nodeName + QLatin1Char(' ') + QString::number(fn->overloadNumber(), 36);
     }
 
-    if (node->isFunction(Node::QML))
+    if (node->isFunction(Genus::QML))
         return QLatin1Char('E') + nodeName + QLatin1Char(' ') +
             QString::number(static_cast<const FunctionNode*>(node)->overloadNumber(), 36);
 
@@ -214,7 +222,10 @@ void Section::insert(Node *node)
         }
     }
 
-    if (node->isPrivate() || node->isInternal()) {
+    const InclusionPolicy policy = Config::instance().createInclusionPolicy();
+    const NodeContext context = node->createContext();
+
+    if (!InclusionFilter::isIncluded(policy, context)) {
         irrelevant = true;
     } else if (node->isFunction()) {
         auto *func = static_cast<FunctionNode *>(node);
@@ -240,7 +251,7 @@ void Section::insert(Node *node)
             if (inherited && (node->parent()->isClassNode() || node->parent()->isNamespace())) {
                 if (m_inheritedMembers.isEmpty()
                     || m_inheritedMembers.last().first != node->parent()) {
-                    std::pair<Aggregate *, int> p(node->parent(), 0);
+                    std::pair<const Aggregate *, int> p(node->parent(), 0);
                     m_inheritedMembers.append(p);
                 }
                 m_inheritedMembers.last().second++;
@@ -259,7 +270,11 @@ void Section::insert(Node *node)
  */
 bool Section::insertReimplementedMember(Node *node)
 {
-    if (!node->isPrivate() && !node->isRelatedNonmember()) {
+    const InclusionPolicy policy = Config::instance().createInclusionPolicy();
+    const NodeContext context = node->createContext();
+
+    // Use specialized visibility check for documented reimplemented members
+    if (node->isInAPI() && InclusionFilter::isReimplementedMemberVisible(policy, context) && !node->isRelatedNonmember()) {
         const auto *fn = static_cast<const FunctionNode *>(node);
         if (!fn->overridesThis().isEmpty()) {
             if (fn->parent() == m_aggregate) {
@@ -280,7 +295,7 @@ bool Section::insertReimplementedMember(Node *node)
  */
 void Section::reduce()
 {
-    // TODO:TEMPORARY:INTERMEDITATE: Section uses a series of maps
+    // TODO:TEMPORARY:INTERMEDIATE: Section uses a series of maps
     // to internally manage the categorization of the various members
     // of an aggregate. It further uses a secondary "flattened"
     // (usually vector) version that is later used by consumers of a
@@ -315,7 +330,14 @@ void Section::reduce()
     // should be more lightweight and more than offset the
     // multiple-calls.
     static auto node_less_than = [](const Node* left, const Node* right) {
-      return sortName(left) < sortName(right);
+        // For shared comment nodes, compare the names of the first child
+        // nodes instead of the names of the nodes themselves, which are
+        // usually empty.
+        if (left->isSharedCommentNode())
+            left = static_cast<const SharedCommentNode *>(left)->collective().first();
+        if (right->isSharedCommentNode())
+            right = static_cast<const SharedCommentNode *>(right)->collective().first();
+        return sortName(left) < sortName(right);
     };
 
     std::stable_sort(m_members.begin(), m_members.end(), node_less_than);
@@ -335,177 +357,155 @@ void Section::reduce()
   Each element in a vector is an instance of Section, which
   contains all the elements that will be documented in one
   section of a reference documentation page.
+
+  The constructor determines the appropriate section layout based on
+  the aggregate's node type (C++ class, QML type, or generic
+  namespace/header). Callers access the result through the unified
+  summarySections() and detailsSections() accessors without needing
+  to know which variant was selected.
  */
 
 /*!
-  This constructor builds the vectors of sections based on the
+  This constructor builds the section vectors based on the
   type of the \a aggregate node.
  */
-Sections::Sections(Aggregate *aggregate) : m_aggregate(aggregate)
+Sections::Sections(const Aggregate *aggregate) : m_aggregate(aggregate)
 {
-    initAggregate(s_allMembers, m_aggregate);
+    m_allMembers.setAggregate(m_aggregate);
     switch (m_aggregate->nodeType()) {
-    case Node::Class:
-    case Node::Struct:
-    case Node::Union:
-        initAggregate(s_stdCppClassSummarySections, m_aggregate);
-        initAggregate(s_stdCppClassDetailsSections, m_aggregate);
+    case NodeType::Class:
+    case NodeType::Struct:
+    case NodeType::Union:
+        m_summarySections = makeCppClassSummarySections();
+        m_detailsSections = makeCppClassDetailsSections();
+        initAggregate(m_summarySections, m_aggregate);
+        initAggregate(m_detailsSections, m_aggregate);
         buildStdCppClassRefPageSections();
         break;
-    case Node::QmlType:
-    case Node::QmlValueType:
-        initAggregate(s_stdQmlTypeSummarySections, m_aggregate);
-        initAggregate(s_stdQmlTypeDetailsSections, m_aggregate);
+    case NodeType::QmlType:
+    case NodeType::QmlValueType:
+        m_summarySections = makeQmlTypeSummarySections();
+        m_detailsSections = makeQmlTypeDetailsSections();
+        initAggregate(m_summarySections, m_aggregate);
+        initAggregate(m_detailsSections, m_aggregate);
         buildStdQmlTypeRefPageSections();
         break;
-    case Node::Namespace:
-    case Node::HeaderFile:
-    case Node::Proxy:
+    case NodeType::Namespace:
+    case NodeType::HeaderFile:
+    case NodeType::Proxy:
     default:
-        initAggregate(s_stdSummarySections, m_aggregate);
-        initAggregate(s_stdDetailsSections, m_aggregate);
+        m_summarySections = makeStdSummarySections();
+        m_detailsSections = makeStdDetailsSections();
+        initAggregate(m_summarySections, m_aggregate);
+        initAggregate(m_detailsSections, m_aggregate);
         buildStdRefPageSections();
         break;
     }
 }
 
 /*!
-  This constructor builds a vector of sections from the \e since
+  This constructor builds the since sections from the \e since
   node map, \a nsmap
  */
-Sections::Sections(const NodeMultiMap &nsmap) : m_aggregate(nullptr)
+Sections::Sections(const NodeMultiMap &nsmap)
+    : m_aggregate(nullptr), m_sinceSections(makeSinceSections())
 {
     if (nsmap.isEmpty())
         return;
-    SectionVector &sections = sinceSections();
     for (auto it = nsmap.constBegin(); it != nsmap.constEnd(); ++it) {
         Node *node = it.value();
         switch (node->nodeType()) {
-        case Node::QmlType:
-            sections[SinceQmlTypes].appendMember(node);
+        case NodeType::QmlType:
+            m_sinceSections[SinceQmlTypes].appendMember(node);
             break;
-        case Node::Namespace:
-            sections[SinceNamespaces].appendMember(node);
+        case NodeType::Namespace:
+            m_sinceSections[SinceNamespaces].appendMember(node);
             break;
-        case Node::Class:
-        case Node::Struct:
-        case Node::Union:
-            sections[SinceClasses].appendMember(node);
+        case NodeType::Class:
+        case NodeType::Struct:
+        case NodeType::Union:
+            m_sinceSections[SinceClasses].appendMember(node);
             break;
-        case Node::Enum: {
+        case NodeType::Enum: {
             // The map can contain an enum node with \since, or an enum node
             // with \value containing a since-clause. In the latter case,
             // key() is an empty string.
             if (!it.key().isEmpty())
-                sections[SinceEnumTypes].appendMember(node);
+                m_sinceSections[SinceEnumTypes].appendMember(node);
             else
-                sections[SinceEnumValues].appendMember(node);
+                m_sinceSections[SinceEnumValues].appendMember(node);
             break;
         }
-        case Node::Typedef:
-        case Node::TypeAlias:
-            sections[SinceTypeAliases].appendMember(node);
+        case NodeType::Typedef:
+        case NodeType::TypeAlias:
+            m_sinceSections[SinceTypeAliases].appendMember(node);
             break;
-        case Node::Function: {
+        case NodeType::Function: {
             const auto *fn = static_cast<const FunctionNode *>(node);
             switch (fn->metaness()) {
-            case FunctionNode::QmlSignal:
-                sections[SinceQmlSignals].appendMember(node);
+            case Metaness::QmlSignal:
+                m_sinceSections[SinceQmlSignals].appendMember(node);
                 break;
-            case FunctionNode::QmlSignalHandler:
-                sections[SinceQmlSignalHandlers].appendMember(node);
+            case Metaness::QmlSignalHandler:
+                m_sinceSections[SinceQmlSignalHandlers].appendMember(node);
                 break;
-            case FunctionNode::QmlMethod:
-                sections[SinceQmlMethods].appendMember(node);
+            case Metaness::QmlMethod:
+                m_sinceSections[SinceQmlMethods].appendMember(node);
                 break;
             default:
                 if (fn->isMacro())
-                    sections[SinceMacros].appendMember(node);
+                    m_sinceSections[SinceMacros].appendMember(node);
                 else {
                     Node *p = fn->parent();
                     if (p) {
                         if (p->isClassNode())
-                            sections[SinceMemberFunctions].appendMember(node);
+                            m_sinceSections[SinceMemberFunctions].appendMember(node);
                         else if (p->isNamespace()) {
                             if (p->name().isEmpty())
-                                sections[SinceGlobalFunctions].appendMember(node);
+                                m_sinceSections[SinceGlobalFunctions].appendMember(node);
                             else
-                                sections[SinceNamespaceFunctions].appendMember(node);
+                                m_sinceSections[SinceNamespaceFunctions].appendMember(node);
                         } else
-                            sections[SinceGlobalFunctions].appendMember(node);
+                            m_sinceSections[SinceGlobalFunctions].appendMember(node);
                     } else
-                        sections[SinceGlobalFunctions].appendMember(node);
+                        m_sinceSections[SinceGlobalFunctions].appendMember(node);
                 }
                 break;
             }
             break;
         }
-        case Node::Property:
-            sections[SinceProperties].appendMember(node);
+        case NodeType::Property:
+            m_sinceSections[SinceProperties].appendMember(node);
             break;
-        case Node::Variable:
-            sections[SinceVariables].appendMember(node);
+        case NodeType::SharedComment:
+            if (node->isPropertyGroup())
+                m_sinceSections[SinceQmlProperties].appendMember(node);
             break;
-        case Node::QmlProperty:
-            sections[SinceQmlProperties].appendMember(node);
+        case NodeType::Variable:
+            m_sinceSections[SinceVariables].appendMember(node);
+            break;
+        case NodeType::QmlProperty:
+            m_sinceSections[SinceQmlProperties].appendMember(node);
+            break;
+        case NodeType::QmlEnum:
+            m_sinceSections[SinceQmlEnumTypes].appendMember(node);
+            break;
+        case NodeType::Concept:
+            m_sinceSections[SinceConcepts].appendMember(node);
             break;
         default:
             break;
         }
-    }
-}
-
-/*!
-  The behavior of the destructor depends on the type of the
-  Aggregate node that was passed to the constructor. If the
-  constructor was passed a multimap, the destruction is a
-  bit different because there was no Aggregate node.
- */
-Sections::~Sections()
-{
-    if (m_aggregate) {
-        switch (m_aggregate->nodeType()) {
-        case Node::Class:
-        case Node::Struct:
-        case Node::Union:
-            clear(stdCppClassSummarySections());
-            clear(stdCppClassDetailsSections());
-            allMembersSection().clear();
-            break;
-        case Node::QmlType:
-        case Node::QmlValueType:
-            clear(stdQmlTypeSummarySections());
-            clear(stdQmlTypeDetailsSections());
-            allMembersSection().clear();
-            break;
-        default:
-            clear(stdSummarySections());
-            clear(stdDetailsSections());
-            allMembersSection().clear();
-            break;
-        }
-        m_aggregate = nullptr;
-    } else {
-        clear(sinceSections());
     }
 }
 
 /*!
   Initialize the Aggregate in each Section of vector \a v with \a aggregate.
  */
-void Sections::initAggregate(SectionVector &v, Aggregate *aggregate)
+void Sections::initAggregate(SectionVector &v, const Aggregate *aggregate)
 {
     for (Section &section : v)
         section.setAggregate(aggregate);
-}
-
-/*!
-  Reset each Section in vector \a v to its initialized state.
- */
-void Sections::clear(QList<Section> &v)
-{
-    for (Section &section : v)
-        section.clear();
 }
 
 /*!
@@ -542,20 +542,20 @@ void Sections::stdRefPageSwitch(SectionVector &v, Node *n)
 {
     auto *t = nodeToTestForDistribution(n);
     switch (t->nodeType()) {
-    case Node::Namespace:
+    case NodeType::Namespace:
         v[StdNamespaces].insert(n);
         return;
-    case Node::Class:
-    case Node::Struct:
-    case Node::Union:
+    case NodeType::Class:
+    case NodeType::Struct:
+    case NodeType::Union:
         v[StdClasses].insert(n);
         return;
-    case Node::Enum:
-    case Node::Typedef:
-    case Node::TypeAlias:
+    case NodeType::Enum:
+    case NodeType::Typedef:
+    case NodeType::TypeAlias:
         v[StdTypes].insert(n);
         return;
-    case Node::Function: {
+    case NodeType::Function: {
         auto *func = static_cast<FunctionNode *>(t);
         if (func->isMacro())
             v[StdMacros].insert(n);
@@ -563,7 +563,7 @@ void Sections::stdRefPageSwitch(SectionVector &v, Node *n)
             v[StdFunctions].insert(n);
     }
         return;
-    case Node::Variable: {
+    case NodeType::Variable: {
         const auto *var = static_cast<const VariableNode *>(t);
         if (!var->doc().isEmpty()) {
             if (var->isStatic())
@@ -606,15 +606,15 @@ void Sections::buildStdRefPageSections()
     for (auto it = m_aggregate->constBegin(); it != m_aggregate->constEnd(); ++it) {
         Node *n = *it;
         if (documentAll || n->hasDoc()) {
-            stdRefPageSwitch(stdSummarySections(), n);
+            stdRefPageSwitch(m_summarySections, n);
             if (!n->isSharingComment())
-                stdRefPageSwitch(stdDetailsSections(), n);
+                stdRefPageSwitch(m_detailsSections, n);
         }
     }
     if (!m_aggregate->relatedByProxy().isEmpty()) {
         const QList<Node *> &relatedBy = m_aggregate->relatedByProxy();
         for (const auto &node : relatedBy)
-            stdRefPageSwitch(stdSummarySections(), node);
+            stdRefPageSwitch(m_summarySections, node);
     }
     /*
       If we are building the sections for the reference page
@@ -625,12 +625,12 @@ void Sections::buildStdRefPageSections()
         const QList<Node *> &children = ns->includedChildren();
         for (const auto &child : children) {
             if (documentAll || child->hasDoc())
-                stdRefPageSwitch(stdSummarySections(), child);
+                stdRefPageSwitch(m_summarySections, child);
         }
     }
-    reduce(stdSummarySections());
-    reduce(stdDetailsSections());
-    allMembersSection().reduce();
+    reduce(m_summarySections);
+    reduce(m_detailsSections);
+    m_allMembers.reduce();
 }
 
 /*!
@@ -640,8 +640,10 @@ void Sections::buildStdRefPageSections()
  */
 void Sections::distributeNodeInSummaryVector(SectionVector &sv, Node *n)
 {
-    if (n->isSharedCommentNode())
+    if (n->isSharedCommentNode()) {
+        static_cast<SharedCommentNode *>(n)->sort();
         return;
+    }
     if (n->isFunction()) {
         auto *fn = static_cast<FunctionNode *>(n);
         if (fn->isRelatedNonmember()) {
@@ -661,12 +663,12 @@ void Sections::distributeNodeInSummaryVector(SectionVector &sv, Node *n)
             else
                 sv[ProtectedSlots].insert(fn);
         } else if (fn->isSignal()) {
-            if (fn->isPublic())
+            if (fn->isPublic() && fn->isInAPI())
                 sv[Signals].insert(fn);
         } else if (fn->isPublic()) {
-            if (fn->isStatic())
+            if (fn->isStatic() && fn->isInAPI())
                 sv[StaticPublicMembers].insert(fn);
-            else if (!sv[PublicFunctions].insertReimplementedMember(fn))
+            else if (!sv[PublicFunctions].insertReimplementedMember(fn) && fn->isInAPI())
                 sv[PublicFunctions].insert(fn);
         } else if (fn->isPrivate()) {
             if (fn->isStatic())
@@ -696,8 +698,10 @@ void Sections::distributeNodeInSummaryVector(SectionVector &sv, Node *n)
         } else {
             if (n->isPublic())
                 sv[PublicVariables].insert(n);
-            else if (!n->isPrivate())
+            else if (n->isProtected())
                 sv[ProtectedVariables].insert(n);
+            else if (n->isPrivate())
+                sv[PrivateVariables].insert(n);
         }
         return;
     }
@@ -709,11 +713,11 @@ void Sections::distributeNodeInSummaryVector(SectionVector &sv, Node *n)
         return;
     if (n->isProperty())
         sv[Properties].insert(n);
-    else if (n->isPublic())
+    else if (n->isPublic() && n->isInAPI())
         sv[PublicTypes].insert(n);
     else if (n->isPrivate())
         sv[PrivateTypes].insert(n);
-    else
+    else if (n->isProtected())
         sv[ProtectedTypes].insert(n);
 }
 
@@ -747,7 +751,7 @@ void Sections::distributeNodeInDetailsVector(SectionVector &dv, Node *n)
         dv[DetailsRelatedNonmembers].insert(n);
         return;
     }
-    if (t->isEnumType() || t->isTypedef()) {
+    if (t->isEnumType(Genus::CPP) || t->isTypedef()) {
         if (t->name() != QLatin1String("QtGadgetHelper"))
             dv[DetailsMemberTypes].insert(n);
         return;
@@ -775,6 +779,8 @@ void Sections::distributeQmlNodeInDetailsVector(SectionVector &dv, Node *n)
             dv[QmlAttachedProperties].insert(n);
         else
             dv[QmlProperties].insert(n);
+    } else if (t->isEnumType(Genus::QML)) {
+        dv[QmlEnumTypes].insert(n);
     } else if (t->isFunction()) {
         auto *fn = static_cast<FunctionNode *>(t);
         if (fn->isQmlSignal()) {
@@ -808,6 +814,8 @@ void Sections::distributeQmlNodeInSummaryVector(SectionVector &sv, Node *n, bool
             sv[QmlAttachedProperties].insert(pn);
         else
             sv[QmlProperties].insert(pn);
+    } else if (n->isEnumType(Genus::QML)) {
+        sv[QmlEnumTypes].insert(n);
     } else if (n->isFunction()) {
         auto *fn = static_cast<FunctionNode *>(n);
         if (fn->isQmlSignal()) {
@@ -834,7 +842,7 @@ void Sections::distributeQmlNodeInSummaryVector(SectionVector &sv, Node *n, bool
     }
 }
 
-static void pushBaseClasses(QStack<ClassNode *> &stack, ClassNode *cn)
+static void pushBaseClasses(QStack<const ClassNode *> &stack, const ClassNode *cn)
 {
     const QList<RelatedClass> baseClasses = cn->baseClasses();
     for (const auto &cls : baseClasses) {
@@ -849,41 +857,46 @@ static void pushBaseClasses(QStack<ClassNode *> &stack, ClassNode *cn)
  */
 void Sections::buildStdCppClassRefPageSections()
 {
-    SectionVector &summarySections = stdCppClassSummarySections();
-    SectionVector &detailsSections = stdCppClassDetailsSections();
-    Section &allMembers = allMembersSection();
+    const InclusionPolicy policy = Config::instance().createInclusionPolicy();
 
     for (auto it = m_aggregate->constBegin(); it != m_aggregate->constEnd(); ++it) {
         Node *n = *it;
-        if (!n->isPrivate() && !n->isProperty() && !n->isRelatedNonmember()
-            && !n->isSharedCommentNode())
-            allMembers.insert(n);
-
-        distributeNodeInSummaryVector(summarySections, n);
-        distributeNodeInDetailsVector(detailsSections, n);
+        const NodeContext context = n->createContext();
+        if (InclusionFilter::isIncluded(policy, context) && !n->isProperty()
+            && !n->isRelatedNonmember() && !n->isSharedCommentNode()) {
+            m_allMembers.insert(n);
+        }
+        distributeNodeInSummaryVector(m_summarySections, n);
+        distributeNodeInDetailsVector(m_detailsSections, n);
     }
     if (!m_aggregate->relatedByProxy().isEmpty()) {
         const QList<Node *> relatedBy = m_aggregate->relatedByProxy();
         for (const auto &node : relatedBy)
-            distributeNodeInSummaryVector(summarySections, node);
+            distributeNodeInSummaryVector(m_summarySections, node);
     }
 
-    QStack<ClassNode *> stack;
-    auto *cn = static_cast<ClassNode *>(m_aggregate);
+    QStack<const ClassNode *> stack;
+    QSet<const ClassNode *> visited;
+    auto *cn = static_cast<const ClassNode *>(m_aggregate);
+
     pushBaseClasses(stack, cn);
     while (!stack.isEmpty()) {
-        ClassNode *cn = stack.pop();
-        for (auto it = cn->constBegin(); it != cn->constEnd(); ++it) {
-            Node *n = *it;
-            if (!n->isPrivate() && !n->isProperty() && !n->isRelatedNonmember()
-                && !n->isSharedCommentNode())
-                allMembers.insert(n);
+        const ClassNode *cur = stack.pop();
+        if (visited.contains(cur))
+            continue;
+        visited.insert(cur);
+        for (Node *n : cur->childNodes()) {
+            const NodeContext context = n->createContext();
+            if (InclusionFilter::isIncluded(policy, context) && !n->isProperty()
+                && !n->isRelatedNonmember() && !n->isSharedCommentNode()) {
+                m_allMembers.insert(n);
+            }
         }
-        pushBaseClasses(stack, cn);
+        pushBaseClasses(stack, cur);
     }
-    reduce(summarySections);
-    reduce(detailsSections);
-    allMembers.reduce();
+    reduce(m_summarySections);
+    reduce(m_detailsSections);
+    m_allMembers.reduce();
 }
 
 /*!
@@ -893,16 +906,15 @@ void Sections::buildStdCppClassRefPageSections()
 void Sections::buildStdQmlTypeRefPageSections()
 {
     ClassNodes *classNodes = nullptr;
-    SectionVector &summarySections = stdQmlTypeSummarySections();
-    SectionVector &detailsSections = stdQmlTypeDetailsSections();
-    Section &allMembers = allMembersSection();
 
     const Aggregate *qtn = m_aggregate;
     while (qtn) {
         if (!qtn->isAbstract() || !classNodes)
-            classNodes = &allMembers.classNodesList().emplace_back(static_cast<const QmlTypeNode*>(qtn), NodeVector{});
+            classNodes = &m_allMembers.classNodesList().emplace_back(static_cast<const QmlTypeNode*>(qtn), NodeVector{});
+        const InclusionPolicy policy = Config::instance().createInclusionPolicy();
         for (const auto n : qtn->childNodes()) {
-            if (n->isInternal())
+            const NodeContext context = n->createContext();
+            if (!InclusionFilter::isIncluded(policy, context))
                 continue;
 
             // Skip overridden property/function documentation from abstract base type
@@ -923,14 +935,14 @@ void Sections::buildStdQmlTypeRefPageSections()
             }
 
             if (!n->isSharedCommentNode() || n->isPropertyGroup()) {
-                allMembers.insert(n);
+                m_allMembers.insert(n);
                 classNodes->second.push_back(n);
             }
 
 
             if (qtn == m_aggregate || qtn->isAbstract()) {
-                distributeQmlNodeInSummaryVector(summarySections, n);
-                distributeQmlNodeInDetailsVector(detailsSections, n);
+                distributeQmlNodeInSummaryVector(m_summarySections, n);
+                distributeQmlNodeInDetailsVector(m_detailsSections, n);
             }
         }
         if (qtn->qmlBaseNode() == qtn) {
@@ -941,9 +953,9 @@ void Sections::buildStdQmlTypeRefPageSections()
         qtn = qtn->qmlBaseNode();
     }
 
-    reduce(summarySections);
-    reduce(detailsSections);
-    allMembers.reduce();
+    reduce(m_summarySections);
+    reduce(m_detailsSections);
+    m_allMembers.reduce();
 }
 
 /*!
@@ -955,26 +967,13 @@ void Sections::buildStdQmlTypeRefPageSections()
 bool Sections::hasObsoleteMembers(SectionPtrVector *summary_spv,
                                   SectionPtrVector *details_spv) const
 {
-    const SectionVector *sections = nullptr;
-    if (m_aggregate->isClassNode())
-        sections = &stdCppClassSummarySections();
-    else if (m_aggregate->isQmlType())
-        sections = &stdQmlTypeSummarySections();
-    else
-        sections = &stdSummarySections();
-    for (const auto &section : *sections) {
+    for (const auto &section : m_summarySections) {
         if (!section.obsoleteMembers().isEmpty())
             summary_spv->append(&section);
     }
-    if (m_aggregate->isClassNode())
-        sections = &stdCppClassDetailsSections();
-    else if (m_aggregate->isQmlType())
-        sections = &stdQmlTypeDetailsSections();
-    else
-        sections = &stdDetailsSections();
-    for (const auto &it : *sections) {
-        if (!it.obsoleteMembers().isEmpty())
-            details_spv->append(&it);
+    for (const auto &section : m_detailsSections) {
+        if (!section.obsoleteMembers().isEmpty())
+            details_spv->append(&section);
     }
     return !summary_spv->isEmpty();
 }

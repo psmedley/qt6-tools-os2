@@ -4,12 +4,14 @@
 #include "qmlpropertynode.h"
 
 #include "classnode.h"
-#include "propertynode.h"
 #include "enumnode.h"
+#include "genustypes.h"
+#include "propertynode.h"
+#include "qdocdatabase.h"
+#include "qdoclogging.h"
 
 #include <utility>
-#include "qdocdatabase.h"
-#include "utilities.h"
+
 
 QT_BEGIN_NAMESPACE
 
@@ -20,14 +22,16 @@ using namespace Qt::StringLiterals;
  */
 QmlPropertyNode::QmlPropertyNode(Aggregate *parent, const QString &name, QString type,
                                  bool attached)
-    : Node(QmlProperty, parent, name),
+    : Node(NodeType::QmlProperty, parent, name),
       m_type(std::move(type)),
       m_attached(attached)
 {
     if (m_type == "alias")
         m_isAlias = true;
     if (name.startsWith("__"))
-        setStatus(Internal);
+        setStatus(Status::Internal);
+    // Set the default prefix for enumerators
+    m_nativeEnum.setPrefix(parent->name());
 }
 
 /*!
@@ -51,43 +55,6 @@ void QmlPropertyNode::setDataType(const QString &dataType)
   Returns \c true if this QML property node is marked as a
   read-only property.
 */
-
-/*!
-    \fn const EnumNode *QmlPropertyNode::enumNode() const
-
-    Returns the node representing the C++ enumeration associated
-    with this property, or \nullptr.
-*/
-
-/*!
-    Returns the prefix to use for documentated enumerators from
-    the associated C++ enum for this property.
-*/
-const QString &QmlPropertyNode::enumPrefix() const
-{
-    return !m_enumNode.second.isEmpty() ?
-            m_enumNode.second : parent()->name();
-}
-
-/*!
-    Locates the node specified by \a path and sets it as the C++ enumeration
-    associated with this property.
-
-    \a registeredQmlName is used as the prefix in the generated enum value
-    documentation.
-
-    \note The target EnumNode is searched under the primary tree only.
-
-    Returns \c true on success.
-*/
-bool QmlPropertyNode::setEnumNode(const QString &path, const QString &registeredQmlName)
-{
-    m_enumNode.first = static_cast<EnumNode*>(
-        QDocDatabase::qdocDB()->primaryTree()->findNodeByNameAndType(path.split("::"), &Node::isEnumType)
-    );
-    m_enumNode.second = registeredQmlName;
-    return m_enumNode.first != nullptr;
-}
 
 /*!
     Marks this property as a list if \a isList is \c true.
@@ -143,6 +110,9 @@ bool QmlPropertyNode::isReadOnly()
 /*!
     Returns \c true if this QML property is marked with \required or the
     corresponding C++ property uses the REQUIRED keyword.
+
+    \note Like isReadOnly(), this method resolves and caches the attribute
+    from the associated C++ property on first call.
 */
 bool QmlPropertyNode::isRequired()
 {
@@ -150,7 +120,62 @@ bool QmlPropertyNode::isRequired()
         return fromFlagValue(m_required, false);
 
     PropertyNode *pn = findCorrespondingCppProperty();
-    return pn != nullptr && pn->isRequired();
+    bool required = pn != nullptr && pn->isRequired();
+    markRequired(required);
+    return required;
+}
+
+/*!
+    \internal
+
+    \fn bool QmlPropertyNode::isReadOnly() const
+    \fn bool QmlPropertyNode::isRequired() const
+
+    Const overloads that delegate to the resolving non-const versions
+    when the attribute hasn't been cached yet. This ensures consistent
+    behavior regardless of const-qualification at the call site.
+*/
+bool QmlPropertyNode::isReadOnly() const
+{
+    if (m_readOnly != FlagValueDefault)
+        return fromFlagValue(m_readOnly, false);
+
+    return const_cast<QmlPropertyNode *>(this)->isReadOnly();
+}
+
+bool QmlPropertyNode::isRequired() const
+{
+    if (m_required != FlagValueDefault)
+        return fromFlagValue(m_required, false);
+
+    return const_cast<QmlPropertyNode *>(this)->isRequired();
+}
+
+/*!
+    Returns a list of hint strings for this QML property, such as
+    "default", "read-only", or "required".
+
+    This method triggers resolution of attributes from associated C++
+    properties if they haven't been resolved yet.
+
+    \note The "attached" hint is not included here because attached
+    properties are already distinguished by their naming convention
+    (Type.property vs property).
+
+    \note The "default: value" hint is not included here as it requires
+    context-specific logic (avoiding "default default: value").
+*/
+QStringList QmlPropertyNode::hints() const
+{
+    QStringList result;
+    if (isDefault())
+        result << u"default"_s;
+    if (isReadOnly())
+        result << u"read-only"_s;
+    if (isRequired())
+        result << u"required"_s;
+
+    return result;
 }
 
 /*!

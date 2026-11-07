@@ -132,7 +132,6 @@ qt_internal_add_module(DesignerComponentsPrivate
     PRECOMPILED_HEADER
         "lib_pch.h"
     NO_GENERATE_CPP_EXPORTS
-    OS2_SHORT_NAME Qt6DesCo
 )
 
 set(ui_sources

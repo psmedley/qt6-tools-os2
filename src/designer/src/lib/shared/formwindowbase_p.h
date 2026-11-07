@@ -1,5 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only WITH Qt-GPL-exception-1.0
+// Qt-Security score:significant reason:default
 
 //
 //  W A R N I N G
@@ -127,7 +128,7 @@ public:
         LFLineTerminator,
         CRLFLineTerminator,
         NativeLineTerminator =
-#if defined (Q_OS_DOSLIKE)
+#if defined (Q_OS_WIN)
             CRLFLineTerminator
 #else
             LFLineTerminator
@@ -139,6 +140,9 @@ public:
 
     bool useIdBasedTranslations() const;
     void setUseIdBasedTranslations(bool v);
+
+    QString idBasedTranslationLabel() const;
+    void setIdBasedTranslationLabel(const QString&);
 
     bool connectSlotsByName() const;
     void setConnectSlotsByName(bool v);
