@@ -242,7 +242,7 @@ void CmdLineParser::showMessage(const QString &msg, bool error)
     TRACE_OBJ
     if (m_quiet)
         return;
-#ifdef Q_OS_WIN
+#ifdef Q_OS_DOSLIKE
     QString message = "<pre>"_L1 % msg % "</pre>"_L1;
     if (error)
         QMessageBox::critical(0, tr("Error"), message);

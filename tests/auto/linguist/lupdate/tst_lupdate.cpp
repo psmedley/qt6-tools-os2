@@ -230,7 +230,7 @@ void tst_lupdate::good_data()
     QDir parsingDir(m_basePath + "good"_L1);
     QStringList dirs = parsingDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
 
-#ifndef Q_OS_WIN
+#ifndef Q_OS_DOSLIKE
     dirs.removeAll("backslashes"_L1);
 #endif
 #ifndef Q_OS_MACOS

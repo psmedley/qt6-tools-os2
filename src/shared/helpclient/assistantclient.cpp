@@ -69,7 +69,7 @@ bool AssistantClient::isRunning() const
 QString AssistantClient::binary()
 {
     QString app = QLibraryInfo::paths(QLibraryInfo::BinariesPath).value(0) + QDir::separator();
-#if defined(Q_OS_WIN)
+#if defined(Q_OS_DOSLIKE)
     app += "assistant.exe"_L1;
 #elif !defined(Q_OS_MACOS)
     app += "assistant"_L1;
