@@ -309,7 +309,9 @@ qsizetype HtmlGenerator::generateAtom(const Atom *atom, const Node *relative, Co
             const Node *node = nullptr;
             QString link = getAutoLink(atom, relative, &node, genus);
             if (link.isEmpty()) {
-                if (autolinkErrors() && relative)
+                // Warn if warnings are enabled, linking occurs from a relative
+                // node and no target is found. Do not warn about self-linking.
+                if (autolinkErrors() && relative && relative != node)
                     relative->doc().location().warning(
                             QStringLiteral("Can't autolink to '%1'").arg(atom->string()));
             } else if (node && node->isDeprecated()) {
@@ -1391,7 +1393,6 @@ void HtmlGenerator::generateQmlTypePage(QmlTypeNode *qcn, CodeMarker *marker)
     else
         htmlTitle.append(" QML Type");
 
-
     generateHeader(htmlTitle, qcn, marker);
     Sections sections(qcn);
     generateTableOfContents(qcn, marker, &sections.stdQmlTypeSummarySections());
@@ -1922,8 +1923,8 @@ void HtmlGenerator::generateFooter(const Node *node)
 }
 
 /*!
-Lists the required imports and includes in a table.
-The number of rows is known.
+    Lists the required imports and includes in a table.
+    The number of rows is known.
 */
 void HtmlGenerator::generateRequisites(Aggregate *aggregate, CodeMarker *marker)
 {
@@ -2043,7 +2044,7 @@ void HtmlGenerator::addInheritsToMap(QMap<QString, Text> &requisites, Text *text
     \internal
     Add the QML/C++ native type information to the map.
  */
- void HtmlGenerator::addQmlNativeTypesToMap(QMap<QString, Text> &requisites, Text *text,
+void HtmlGenerator::addQmlNativeTypesToMap(QMap<QString, Text> &requisites, Text *text,
                                             const QString &nativeTypeText, ClassNode *classe) const
 {
     if (!text)
@@ -2177,13 +2178,14 @@ void HtmlGenerator::addIncludeFileToMap(const Aggregate *aggregate,
 }
 
 /*!
-Lists the required imports and includes in a table.
-The number of rows is known.
+    Lists the required imports and includes in a table.
+    The number of rows is known.
 */
 void HtmlGenerator::generateQmlRequisites(QmlTypeNode *qcn, CodeMarker *marker)
 {
     if (qcn == nullptr)
         return;
+
     QMap<QString, Text> requisites;
     Text text;
 

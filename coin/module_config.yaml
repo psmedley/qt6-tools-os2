@@ -1,4 +1,5 @@
 version: 2
+alias: qttools
 
 tags: [git]
 
@@ -13,6 +14,9 @@ machine_type:
 
 instructions:
   Build:
+    - type: EnvironmentVariable
+      variableName: VERIFY_SOURCE_SBOM
+      variableValue: "ON"
     - !include "{{qt/qtbase}}/coin_module_build_template_v2.yaml"
 
   Test:
