@@ -30,7 +30,10 @@
 #include "validator.h"
 
 #include <QAction>
+
 #include <QApplication>
+#include <QtWidgets/private/qdialog_p.h> // QAutoPointer
+
 #include <QBitmap>
 #include <QCloseEvent>
 #include <QDebug>
@@ -925,8 +928,8 @@ QPrinter *MainWindow::printer()
 void MainWindow::print()
 {
     int pageNum = 0;
-    QPrintDialog dlg(printer(), this);
-    if (dlg.exec()) {
+    QAutoPointer<QPrintDialog> dlg{new QPrintDialog(printer(), this)};
+    if (dlg->exec()) {
         QApplication::setOverrideCursor(Qt::WaitCursor);
         printer()->setDocName(m_dataModel->condensedSrcFileNames(true));
         statusBar()->showMessage(tr("Printing..."));
@@ -1005,7 +1008,7 @@ void MainWindow::print()
         pout.flushLine(true);
         QApplication::restoreOverrideCursor();
         statusBar()->showMessage(tr("Printing completed"), MessageMS);
-    } else {
+    } else if (dlg) {
         statusBar()->showMessage(tr("Printing aborted"), MessageMS);
     }
 }
@@ -1291,8 +1294,10 @@ void MainWindow::closePhraseBook(QAction *action)
 void MainWindow::editPhraseBook(QAction *action)
 {
     PhraseBook *pb = m_phraseBookMenu[PhraseEditMenu].value(action);
-    PhraseBookBox box(pb, this);
-    box.exec();
+    QAutoPointer<PhraseBookBox> box{new PhraseBookBox(pb, this)};
+    box->exec();
+    if (!box)
+        return; // if `box` was deleted, then *this was, too
 
     updatePhraseDicts();
 }
@@ -1305,8 +1310,8 @@ void MainWindow::printPhraseBook(QAction *action)
 
     int pageNum = 0;
 
-    QPrintDialog dlg(printer(), this);
-    if (dlg.exec()) {
+    QAutoPointer<QPrintDialog> dlg{new QPrintDialog(printer(), this)};
+    if (dlg->exec()) {
         printer()->setDocName(phraseBook->fileName());
         statusBar()->showMessage(tr("Printing..."));
         PrintOut pout(printer());
@@ -1330,7 +1335,7 @@ void MainWindow::printPhraseBook(QAction *action)
         }
         pout.flushLine(true);
         statusBar()->showMessage(tr("Printing completed"), MessageMS);
-    } else {
+    } else if (dlg) {
         statusBar()->showMessage(tr("Printing aborted"), MessageMS);
     }
 }
@@ -1406,18 +1411,18 @@ QString MainWindow::description()
 
 void MainWindow::about()
 {
-    QMessageBox box(this);
-    box.setTextFormat(Qt::RichText);
+    QAutoPointer<QMessageBox> box{new QMessageBox(this)};
+    box->setTextFormat(Qt::RichText);
     QString version = tr("Version %1");
     version = version.arg(QLatin1String(QT_VERSION_STR));
 
-    box.setText(QStringLiteral("<center><img src=\":/images/icons/linguist-128-32.png\"/></img><p>%1</p></center>"
-                               "<p>%2</p>"
-                               "<p>Copyright (C) The Qt Company Ltd.</p>").arg(version, description()));
+    box->setText("<center><img src=\":/images/icons/linguist-128-32.png\"/></img><p>%1</p></center>"
+                 "<p>%2</p>"
+                 "<p>Copyright (C) The Qt Company Ltd.</p>"_L1.arg(version, description()));
 
-    box.setWindowTitle(QApplication::translate("AboutDialog", "Qt Linguist"));
-    box.setIcon(QMessageBox::NoIcon);
-    box.exec();
+    box->setWindowTitle(QApplication::translate("AboutDialog", "Qt Linguist"));
+    box->setIcon(QMessageBox::NoIcon);
+    box->exec();
 }
 
 void MainWindow::aboutQt()

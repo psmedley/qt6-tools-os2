@@ -11,6 +11,7 @@
 
 #include <QtCore/qhash.h>
 #include <QtCore/qregularexpression.h>
+#include <QtCore/qset.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -44,6 +45,9 @@ protected:
     void generateCollectionNode(CollectionNode *cn, CodeMarker *marker) override;
     void generateGenericCollectionPage(CollectionNode *cn, CodeMarker *marker) override;
     [[nodiscard]] QString fileExtension() const override;
+
+    //! Returns \c true if this generator writes a Qt help project (.qhp) file.
+    [[nodiscard]] virtual bool generatesHelpProject() const { return true; }
 
 private:
     enum SubTitleSize { SmallSubTitle, LargeSubTitle };
@@ -105,6 +109,7 @@ private:
                           const Node *actualNode = nullptr);
     void generateSourceLink(const Node *node);
     void generateDetailedMember(const Node *node, const PageNode *relative, CodeMarker *marker);
+    QString memberHeadingRef(const Node *node);
     void generateLink(const Atom *atom);
 
     void emitGroupHeader(const SharedCommentNode *scn);
@@ -157,6 +162,8 @@ private:
     QString m_footer {};
     QString m_address {};
     bool m_noNavigationBar { false };
+    QString m_recentSectionRef {};
+    QSet<QString> m_emittedMemberRefs {};
     QString m_project {};
     QString m_productName {};
     QString m_projectDescription {};

@@ -115,6 +115,7 @@ public:
 
     friend class LinkAtom;
 
+    Atom &operator=(const Atom &) = delete;
     explicit Atom(AtomType type, const QString &string = "") : m_type(type), m_strs(string) { }
 
     Atom(AtomType type, const QString &p1, const QString &p2) : m_type(type), m_strs(p1)
@@ -122,22 +123,10 @@ public:
         if (!p2.isEmpty())
             m_strs << p2;
     }
-
-    Atom(Atom *previous, AtomType type, const QString &string)
-        : m_next(previous->m_next), m_type(type), m_strs(string)
-    {
-        previous->m_next = this;
-    }
-
-    Atom(Atom *previous, AtomType type, const QString &p1, const QString &p2)
-        : m_next(previous->m_next), m_type(type), m_strs(p1)
-    {
-        if (!p2.isEmpty())
-            m_strs << p2;
-        previous->m_next = this;
-    }
+    Atom(const Atom &other) : m_type(other.m_type), m_strs(other.m_strs) {}
 
     virtual ~Atom() = default;
+    virtual Atom *clone() const;
 
     void appendChar(QChar ch) { m_strs[0] += ch; }
     void concatenateString(const QString &string) { m_strs[0] += string; }
@@ -172,15 +161,15 @@ protected:
     QStringList m_strs {};
 };
 
-class LinkAtom : public Atom
+class LinkAtom final : public Atom
 {
 public:
     LinkAtom(const QString &p1, const QString &p2, Location location = Location());
     LinkAtom(Atom::AtomType type, const QString &p1, const QString &p2,
              Location location = Location());
-    LinkAtom(const LinkAtom &t);
-    LinkAtom(Atom *previous, const LinkAtom &t);
+    LinkAtom(const LinkAtom&) = default;
     ~LinkAtom() override = default;
+    LinkAtom *clone() const override;
 
     [[nodiscard]] bool isLinkAtom() const override { return true; }
     Genus genus() override

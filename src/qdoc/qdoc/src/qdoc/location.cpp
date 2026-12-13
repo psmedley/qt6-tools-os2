@@ -22,11 +22,13 @@ QT_BEGIN_NAMESPACE
 
 int Location::s_tabSize;
 int Location::s_warningCount = 0;
+int Location::s_errorCount = 0;
 int Location::s_warningLimit = -1;
 QString Location::s_programName;
 QString Location::s_project;
 QString Location::s_projectRoot;
 QSet<QString> Location::s_reports;
+QSet<QString> Location::s_emittedWarnings;
 QRegularExpression *Location::s_spuriousRegExp = nullptr;
 std::unique_ptr<QFile> Location::s_warningLogFile;
 std::unique_ptr<QTextStream> Location::s_warningLogStream;
@@ -255,6 +257,11 @@ QString Location::fileSuffix() const
   Writes \a message and \a details to stderr as a formatted
   warning message. Does not write the message if qdoc is in
   the Prepare phase.
+
+  A warning whose source location (including the include
+  stack), project, message, and details are all identical to
+  one already reported in this project run is not emitted
+  again. The warning is thereby logged and counted only once.
  */
 void Location::warning(const QString &message, const QString &details) const
 {
@@ -276,22 +283,32 @@ void Location::error(const QString &message, const QString &details) const
 }
 
 /*!
-  Returns the error code QDoc should exit with; EXIT_SUCCESS
-  or the number of documentation warnings if they exceeded
-  the limit set by warninglimit configuration variable.
+  Records a failure that must make the process exit non-zero, independently
+  of the warning limit. The count persists across qdocconf files in one run.
+ */
+void Location::increaseErrorCount()
+{
+    ++s_errorCount;
+}
+
+/*!
+  Returns the error code QDoc should exit with. A recorded failure takes
+  precedence over the warning limit.
  */
 int Location::exitCode()
 {
-    if (s_warningLimit < 0 || s_warningCount <= s_warningLimit)
-        return EXIT_SUCCESS;
+    if (s_warningLimit >= 0 && s_warningCount > s_warningLimit) {
+        Location().emitMessage(
+                Error,
+                QStringLiteral("Documentation warnings (%1) exceeded the limit (%2) for '%3'.")
+                        .arg(QString::number(s_warningCount), QString::number(s_warningLimit),
+                             s_project),
+                QString());
+        if (s_errorCount == 0)
+            return s_warningCount;
+    }
 
-    Location().emitMessage(
-            Error,
-            QStringLiteral("Documentation warnings (%1) exceeded the limit (%2) for '%3'.")
-                    .arg(QString::number(s_warningCount), QString::number(s_warningLimit),
-                         s_project),
-            QString());
-    return s_warningCount;
+    return s_errorCount > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 /*!
@@ -309,21 +326,31 @@ void Location::fatal(const QString &message, const QString &details) const
 }
 
 /*!
-  Writes \a message and \a details to stderr as a formatted
-  report message.
+  Writes \a message and \a details to \c{stderr} as an informational
+  report. Includes the project name and, when available, the file
+  name and line number.
 
-  A report does not include any filename/line number information.
-  Recurring reports with an identical \a message are ignored.
+  Suppresses repeated messages at the same file and line during a
+  QDoc run. Reports without a source location are deduplicated
+  separately by message.
 
-  A report is generated only in \e generate or \e {single-exec}
-  phase. In \e {prepare} phase, this function does nothing.
+  Emits reports only in the \e generate or \e{single-exec} phase.
+  Reports do not count toward the warning limit or affect the exit
+  code.
  */
 void Location::report(const QString &message, const QString &details) const
 {
     const auto &config = Config::instance();
-    if ((!config.preparing() || config.singleExec()) && !s_reports.contains(message)) {
-        emitMessage(Report, message, details);
-        s_reports << message;
+    if (!config.preparing() || config.singleExec()) {
+        // Separate the fields to avoid ambiguous deduplication keys.
+        // Produces e.g. /path/file.qdoc<NUL>33<NUL>Missing alt text
+        QString key = message;
+        if (!isEmpty())
+            key = filePath() + QChar(0) + QString::number(lineNo()) + QChar(0) + message;
+        if (!s_reports.contains(key)) {
+            emitMessage(Report, message, details);
+            s_reports.insert(key);
+        }
     }
 }
 
@@ -353,6 +380,7 @@ void Location::initialize()
 
     if (!config.singleExec())
         s_warningCount = 0;
+    s_emittedWarnings.clear();
     if (qEnvironmentVariableIsSet("QDOC_ENABLE_WARNINGLIMIT")
         || config.get(CONFIG_WARNINGLIMIT + Config::dot + "enabled").asBool())
         s_warningLimit = config.get(CONFIG_WARNINGLIMIT).asInt();
@@ -484,6 +512,8 @@ void Location::terminate()
     delete s_spuriousRegExp;
     s_spuriousRegExp = nullptr;
 
+    s_emittedWarnings.clear();
+
     s_warningLogStream.reset();
     s_warningLogFile.reset();
 }
@@ -511,7 +541,15 @@ void Location::internalError(const QString &hint)
 /*!
   Formats \a message and \a details into a single string
   and outputs that string to \c stderr. \a type specifies
-  whether the \a message is an error or a warning.
+  whether the \a message is an error, warning, or report.
+
+  Each output format validates the same content in one project run, so an
+  identical warning can be encountered once per format. Only the first
+  encounter is emitted, logged, and counted. The key includes the complete
+  location string (including the include stack), the project, the message,
+  and the details. These fields are separated by \c{QChar(0)} to avoid
+  ambiguous boundaries (cf. report()). Errors and reports are never
+  suppressed.
  */
 void Location::emitMessage(MessageType type, const QString &message, const QString &details) const
 {
@@ -520,6 +558,14 @@ void Location::emitMessage(MessageType type, const QString &message, const QStri
                                              QRegularExpression::AnchorAtOffsetMatchOption);
         if (match.hasMatch() && match.capturedLength() == message.size())
             return;
+    }
+
+    if (type == Warning) {
+        const QString key = toString() + QChar(0) + s_project + QChar(0)
+                            + message + QChar(0) + details;
+        if (s_emittedWarnings.contains(key))
+            return;
+        s_emittedWarnings.insert(key);
     }
 
     QString result = message;
@@ -532,19 +578,19 @@ void Location::emitMessage(MessageType type, const QString &message, const QStri
         else if (type == Warning) {
             result.prepend(QStringLiteral(": warning: "));
             ++s_warningCount;
-        }
+        } else if (type == Report)
+            result.prepend("qdoc: '%1': "_L1.arg(s_project));
     } else {
         if (type == Error)
             result.prepend(": [%1] (qdoc) error: "_L1.arg(s_project));
         else if (type == Warning) {
             result.prepend(": [%1] (qdoc) warning: "_L1.arg(s_project));
             ++s_warningCount;
-        }
+        } else if (type == Report)
+            result.prepend(": [%1] (qdoc) report: "_L1.arg(s_project));
     }
-    if (type != Report)
+    if (type != Report || !isEmpty())
         result.prepend(toString());
-    else
-        result.prepend("qdoc: '%1': "_L1.arg(s_project));
     fprintf(stderr, "%s\n", result.toLatin1().data());
     fflush(stderr);
 

@@ -1,13 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <WebXML>
     <document>
-        <module name="PrivateHeadersModule" href="privateheadersmodule-module.html" status="active" location="publicclass.h" documented="true" seen="true" title="" brief="Test module for private header processing">
+        <module name="PrivateHeadersModule" href="privateheadersmodule-module.html" status="active" location="publicclass.h" documented="true" seen="true" brief="Test module for private header processing">
             <description>
                 <generatedlist contents="classesbymodule">
-                    <section>
-                        <heading level="1">Namespaces</heading>
-                        <table width="100%"/>
-                    </section>
                     <section>
                         <heading level="1">Classes</heading>
                         <table width="100%">

@@ -18,6 +18,7 @@
 #include "genustypes.h"
 #include "headernode.h"
 #include "inclusionfilter.h"
+#include "indexserializationcontext.h"
 #include "location.h"
 #include "utilities.h"
 #include "textutils.h"
@@ -44,25 +45,72 @@ enum QDocAttr {
     QDocAttrAttribution
 };
 
-static Node *root_ = nullptr;
-static IndexSectionWriter *post_ = nullptr;
-static QHash<QString, SharedCommentNode *> sharedDocNodes_;
-
 /*!
   \class QDocIndexFiles
 
-  This class handles qdoc index files.
+  This class imports QDoc index files and serializes index sections for
+  module indexes and WebXML output.
  */
+
+/*!
+  \struct QDocIndexFiles::ReadState
+  \internal
+  \brief Holds state for one index file import.
+
+  A new state is created for each file. Deferred base-class resolution,
+  related nodes, and shared documentation remain isolated from other imports.
+*/
+
+/*!
+  \variable QDocIndexFiles::ReadState::project
+  \brief The project name declared by the imported index.
+*/
+
+/*!
+  \variable QDocIndexFiles::ReadState::bases
+  \brief Classes and their base-class names awaiting resolution.
+*/
+
+/*!
+  \variable QDocIndexFiles::ReadState::relatedNodes
+  \brief Related non-member nodes used to resolve references during import.
+*/
+
+/*!
+  \variable QDocIndexFiles::ReadState::sharedDocNodes
+  \brief Shared documentation nodes keyed by property group name.
+*/
+
+/*!
+  \struct QDocIndexFiles::WriteState
+  \internal
+  \brief Holds state for one index file export.
+
+  A standalone index export creates a fresh state. WebXML owns a separate
+  state across the pages it serializes. Neither inherits related-node
+  numbering from an earlier import or output operation.
+*/
+
+/*!
+  \variable QDocIndexFiles::WriteState::root
+  \brief The primary tree root whose traversal completes an index export.
+
+  WebXML leaves this null because it serializes individual pages.
+*/
+
+/*!
+  \variable QDocIndexFiles::WriteState::relatedNodes
+  \brief Related non-member nodes numbered across this serialization operation.
+*/
 
 QDocIndexFiles *QDocIndexFiles::s_qdocIndexFiles = nullptr;
 
 /*!
   Constructs the singleton QDocIndexFiles.
  */
-QDocIndexFiles::QDocIndexFiles() : m_gen(nullptr)
+QDocIndexFiles::QDocIndexFiles()
 {
     m_qdb = QDocDatabase::qdocDB();
-    m_storeLocationInfo = Config::instance().get(CONFIG_LOCATIONINFO).asBool();
 }
 
 /*!
@@ -71,7 +119,6 @@ QDocIndexFiles::QDocIndexFiles() : m_gen(nullptr)
 QDocIndexFiles::~QDocIndexFiles()
 {
     m_qdb = nullptr;
-    m_gen = nullptr;
 }
 
 /*!
@@ -108,11 +155,11 @@ void QDocIndexFiles::readIndexes(const QStringList &indexFiles)
 }
 
 /*!
-  Reads and parses the index file at \a path.
+  Reads and parses the index file at \a path, with a fresh import state.
  */
 void QDocIndexFiles::readIndexFile(const QString &path)
 {
-    sharedDocNodes_.clear();
+    ReadState state;
 
     QFile file(path);
     if (!file.open(QFile::ReadOnly)) {
@@ -144,12 +191,10 @@ void QDocIndexFiles::readIndexFile(const QString &path)
         QDir installDir(path.section('/', 0, -3) + '/' + Generator::outputSubdir());
         indexUrl = installDir.relativeFilePath(path).section('/', 0, -2);
     }
-    m_project = attrs.value(QLatin1String("project")).toString();
+    state.project = attrs.value(QLatin1String("project")).toString();
     QString indexTitle = attrs.value(QLatin1String("indexTitle")).toString();
-    m_basesList.clear();
-    m_relatedNodes.clear();
 
-    NamespaceNode *root = m_qdb->newIndexTree(m_project);
+    NamespaceNode *root = m_qdb->newIndexTree(state.project);
     if (!root) {
         qWarning() << "Issue parsing index tree" << path;
         return;
@@ -160,20 +205,22 @@ void QDocIndexFiles::readIndexFile(const QString &path)
     // Scan all elements in the XML file, constructing a map that contains
     // base classes for each class found.
     while (reader.readNextStartElement()) {
-        readIndexSection(reader, root, indexUrl);
+        readIndexSection(reader, root, indexUrl, state);
     }
 
     // Now that all the base classes have been found for this index,
     // arrange them into an inheritance hierarchy.
-    resolveIndex();
+    resolveIndex(state);
 }
 
 /*!
-  Read a <section> element from the index file and create the
-  appropriate node(s).
+  Reads an element from the index file and creates the appropriate nodes
+  under \a current. The \a indexUrl supplies imported link locations;
+  \a state retains deferred relationships and shared documentation for this
+  file's remaining elements.
  */
 void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
-                                      const QString &indexUrl)
+                                      const QString &indexUrl, ReadState &state)
 {
     QXmlStreamAttributes attributes = reader.attributes();
     QStringView elementName = reader.name();
@@ -192,17 +239,17 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
         bool isIntTypeRelatedValue = false;
         int relatedIndex = attributes.value(QLatin1String("related")).toInt(&isIntTypeRelatedValue);
         if (isIntTypeRelatedValue) {
-            if (adoptRelatedNode(parent, relatedIndex)) {
+            if (adoptRelatedNode(parent, relatedIndex, state)) {
                 reader.skipCurrentElement();
                 return;
             }
         } else {
             QList<Node *>::iterator nodeIterator =
-                    std::find_if(m_relatedNodes.begin(), m_relatedNodes.end(), [&](const Node *relatedNode) {
+                    std::find_if(state.relatedNodes.begin(), state.relatedNodes.end(), [&](const Node *relatedNode) {
                         return (name == relatedNode->name() &&  href == relatedNode->url().section(QLatin1Char('/'), -1));
                     });
 
-            if (nodeIterator != m_relatedNodes.end() && parent) {
+            if (nodeIterator != state.relatedNodes.end() && parent) {
                 parent->adoptChild(*nodeIterator);
                 reader.skipCurrentElement();
                 return;
@@ -236,7 +283,7 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
         if (attributes.hasAttribute(QLatin1String("bases"))) {
             QString bases = attributes.value(QLatin1String("bases")).toString();
             if (!bases.isEmpty())
-                m_basesList.append(
+                state.bases.append(
                         std::pair<ClassNode *, QString>(static_cast<ClassNode *>(node), bases));
         }
         if (!indexUrl.isEmpty())
@@ -309,10 +356,10 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
         if (!propertyGroup.isEmpty()) {
             // Handle the relevant property group by obtaining or creating a
             // shared comment node.
-            SharedCommentNode *scn = sharedDocNodes_.value(propertyGroup);
+            SharedCommentNode *scn = state.sharedDocNodes.value(propertyGroup);
             if (!scn) {
                 scn = new SharedCommentNode(static_cast<QmlTypeNode *>(parent), 0, propertyGroup.split(".").last());
-                sharedDocNodes_[propertyGroup] = scn;
+                state.sharedDocNodes[propertyGroup] = scn;
             }
             if (node) {
                 // Regular properties are appended to the shared comment node.
@@ -596,6 +643,23 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
     }
 
     if (node) {
+        // Read attributes for the requisites table.
+        if (node->isCollectionNode()) {
+            auto *cn = static_cast<CollectionNode *>(node);
+            if (attributes.hasAttribute(QLatin1String("cmakepackage")))
+                cn->setCMakePackage(attributes.value(QLatin1String("cmakepackage")).toString());
+            if (attributes.hasAttribute(QLatin1String("cmakecomponent")))
+                cn->setCMakeComponent(attributes.value(QLatin1String("cmakecomponent")).toString());
+            if (attributes.hasAttribute(QLatin1String("cmaketargetitem")))
+                cn->setCMakeTargetItem(attributes.value(QLatin1String("cmaketargetitem")).toString());
+            if (attributes.hasAttribute(QLatin1String("qtvariable")))
+                cn->setQtVariable(attributes.value(QLatin1String("qtvariable")).toString());
+        }
+        if (node->isAggregate() && attributes.hasAttribute(QLatin1String("includefile"))) {
+            auto *agg = static_cast<Aggregate *>(node);
+            agg->setIncludeFile(attributes.value(QLatin1String("includefile")).toString());
+        }
+
         if (!href.isEmpty()) {
             node->setUrl(href);
             // Include the index URL if it exists
@@ -613,7 +677,7 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
 
         if (attributes.hasAttribute(QLatin1String("related"))) {
             node->setRelatedNonmember(true);
-            m_relatedNodes << node;
+            state.relatedNodes << node;
         }
 
         if (attributes.hasAttribute(QLatin1String("threadsafety"))) {
@@ -696,9 +760,9 @@ void QDocIndexFiles::readIndexSection(QXmlStreamReader &reader, Node *current,
             bool useParent = (elementName == QLatin1String("namespace") && name.isEmpty());
             while (reader.readNextStartElement()) {
                 if (useParent)
-                    readIndexSection(reader, parent, indexUrl);
+                    readIndexSection(reader, parent, indexUrl, state);
                 else
-                    readIndexSection(reader, node, indexUrl);
+                    readIndexSection(reader, node, indexUrl, state);
             }
         }
     }
@@ -735,8 +799,8 @@ void QDocIndexFiles::insertTarget(TargetRec::TargetType type,
 }
 
 /*!
-  This function tries to resolve class inheritance immediately
-  after the index file is read. It is not always possible to
+  This function tries to resolve class inheritance recorded in \a state
+  immediately after its index file is read. It is not always possible to
   resolve a class inheritance at this point, because the base
   class might be in an index file that hasn't been read yet, or
   it might be in one of the header files that will be read for
@@ -748,9 +812,9 @@ void QDocIndexFiles::insertTarget(TargetRec::TargetType type,
   I don't think this is completely correct because it always
   sets the access to public.
  */
-void QDocIndexFiles::resolveIndex()
+void QDocIndexFiles::resolveIndex(ReadState &state)
 {
-    for (const auto &pair : std::as_const(m_basesList)) {
+    for (const auto &pair : std::as_const(state.bases)) {
         const QStringList bases = pair.second.split(QLatin1Char(','));
         for (const auto &base : bases) {
             QStringList basePath = base.split(QString("::"));
@@ -761,8 +825,6 @@ void QDocIndexFiles::resolveIndex()
                 pair.first->addUnresolvedBaseClass(Access::Public, basePath);
         }
     }
-    // No longer needed.
-    m_basesList.clear();
 }
 
 static QString getAccessString(Access t)
@@ -819,25 +881,38 @@ static QString getThreadSafenessString(Node::ThreadSafeness t)
 }
 
 /*!
-    Returns the index of \a node in the list of related non-member nodes.
+    Returns the index of \a node in \a state's related non-member list,
+    adding it if necessary. The numbering lasts for this serialization
+    operation.
 */
-int QDocIndexFiles::indexForNode(Node *node)
+int QDocIndexFiles::indexForNode(Node *node, WriteState &state)
 {
-    qsizetype i = m_relatedNodes.indexOf(node);
+    qsizetype i = state.relatedNodes.indexOf(node);
     if (i == -1) {
-        i = m_relatedNodes.size();
-        m_relatedNodes << node;
+        i = state.relatedNodes.size();
+        state.relatedNodes << node;
     }
     return i;
 }
 
 /*!
-    Adopts the related non-member node identified by \a index to the
-    parent \a adoptiveParent. Returns \c true if successful.
+    Write an attribute to the current element using the \a writer for the
+    attribute with the given \a name if the \a value is not an empty string.
 */
-bool QDocIndexFiles::adoptRelatedNode(Aggregate *adoptiveParent, int index)
+static void writeNonEmpty(QXmlStreamWriter &writer, const QString &name, const QString &value)
 {
-    Node *related = m_relatedNodes.value(index);
+    if (!value.isEmpty())
+        writer.writeAttribute(name, value);
+}
+
+/*!
+    Adopts the related non-member node identified by \a index to the
+    parent \a adoptiveParent. Looks up the index in the current import's
+    \a state. Returns \c true if successful.
+*/
+bool QDocIndexFiles::adoptRelatedNode(Aggregate *adoptiveParent, int index, ReadState &state)
+{
+    Node *related = state.relatedNodes.value(index);
 
     if (adoptiveParent && related) {
         adoptiveParent->adoptChild(related);
@@ -858,7 +933,8 @@ void QDocIndexFiles::writeTargets(QXmlStreamWriter &writer, Node *node)
     if (node->doc().hasTargets()) {
         for (const Atom *target : std::as_const(node->doc().targets())) {
             const QString &title = target->string();
-            const QString &name{TextUtils::asAsciiPrintable(title)};
+            const QString name = target->count() >= 2 ? target->string(1)
+                                                      : TextUtils::asAsciiPrintable(title);
             writer.writeStartElement("target");
             writer.writeAttribute("name", node->isExternalPage() ? title : name);
             if (name != title)
@@ -884,17 +960,18 @@ void QDocIndexFiles::writeTargets(QXmlStreamWriter &writer, Node *node)
   specified, returning true if an element was written, and returning
   false if an element is not written.
 
-  The \a generator is used to compute document locations for hrefs.
+  The \a context supplies document locations and, for inline example entries,
+  example-file locations, along with inclusion and source-location policy.
+  The \a state numbers related nodes across the current output operation.
+  If supplied, \a post extends the section before it closes.
 
   \note Function nodes are processed in generateFunctionSection()
  */
 bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
-                                          const Generator *generator, IndexSectionWriter *post)
+                                          const IndexSerializationContext &context, WriteState &state,
+                                          IndexSectionWriter *post)
 {
-    Q_ASSERT(generator);
-    m_gen = generator;
-
-    post_ = nullptr;
+    Q_ASSERT(context.documentLocation);
     /*
       Don't include index nodes in a new index file.
      */
@@ -1018,8 +1095,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         writer.writeAttribute(baseNameAttr, qmlFullBaseName);
     else if (!baseNameAttr.isEmpty()) {
         const auto &qmlBase = static_cast<QmlTypeNode *>(node)->qmlBaseName();
-        if (!qmlBase.isEmpty())
-            writer.writeAttribute(baseNameAttr, qmlBase);
+        writeNonEmpty(writer, baseNameAttr, qmlBase);
     }
 
     QString href;
@@ -1027,7 +1103,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         QString fullName = node->fullDocumentName();
         if (fullName != objName)
             writer.writeAttribute("fullname", fullName);
-        href = m_gen->fullDocumentLocation(node);
+        href = context.documentLocation(node);
     } else
         href = node->name();
     if (node->isQmlNode()) {
@@ -1035,8 +1111,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         if (p && p->isQmlType() && p->isAbstract())
             href.clear();
     }
-    if (!href.isEmpty())
-        writer.writeAttribute("href", href);
+    writeNonEmpty(writer, "href", href);
 
     writer.writeAttribute("status", getStatusString(node->status()));
     if (!node->isTextPageNode() && !node->isCollectionNode() && !node->isHeader()) {
@@ -1045,18 +1120,16 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
             writer.writeAttribute("abstract", "true");
     }
     const Location &declLocation = node->declLocation();
-    if (!declLocation.fileName().isEmpty())
-        writer.writeAttribute("location", declLocation.fileName());
-    if (m_storeLocationInfo && !declLocation.filePath().isEmpty()) {
+    writeNonEmpty(writer, "location", declLocation.fileName());
+    if (context.storeLocationInfo && !declLocation.filePath().isEmpty()) {
         writer.writeAttribute("filepath", declLocation.filePath());
         writer.writeAttribute("lineno", QString("%1").arg(declLocation.lineNo()));
     }
 
     if (node->isRelatedNonmember())
-        writer.writeAttribute("related", QString::number(indexForNode(node)));
+        writer.writeAttribute("related", QString::number(indexForNode(node, state)));
 
-    if (!node->since().isEmpty())
-        writer.writeAttribute("since", node->since());
+    writeNonEmpty(writer, "since", node->since());
 
     if (node->hasDoc())
         writer.writeAttribute("documented", "true");
@@ -1068,6 +1141,21 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
    if (const auto *metamap = node->doc().metaTagMap(); metamap)
         if (const auto sortKey = metamap->value("sortkey"); !sortKey.isEmpty())
             writer.writeAttribute("sortkey", sortKey);
+
+    // Write attributes for the requisites table.
+    if (node->isCollectionNode() && node->isModule()) {
+        auto *cn = static_cast<CollectionNode *>(node);
+        writeNonEmpty(writer, "cmakepackage", cn->cmakePackage());
+        writeNonEmpty(writer, "cmakecomponent", cn->cmakeComponent());
+        writeNonEmpty(writer, "cmaketargetitem", cn->cmakeTargetItem());
+        writeNonEmpty(writer, "qtvariable", cn->qtVariable());
+    }
+
+    if (node->isAggregate() && node->genus() == Genus::CPP && (!node->parent() || !node->parent()->isClassNode())) {
+        auto *agg = static_cast<Aggregate *>(node);
+        if (agg->includeFile())
+            writer.writeAttribute("includefile", *agg->includeFile());
+    }
 
     QString brief = node->doc().trimmedBriefText(node->name()).toString();
     switch (node->nodeType()) {
@@ -1090,39 +1178,39 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
             baseStringsAsList.sort();
             writer.writeAttribute("bases", baseStringsAsList.join(QLatin1Char(',')));
         }
-        if (!node->physicalModuleName().isEmpty())
-            writer.writeAttribute("module", node->physicalModuleName());
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "module", node->physicalModuleName());
+        writeNonEmpty(writer, "brief", brief);
         if (auto category = node->comparisonCategory(); category != ComparisonCategory::None)
             writer.writeAttribute("comparison_category", comparisonCategoryAsString(category));
     } break;
     case NodeType::HeaderFile: {
         const auto *headerNode = static_cast<const HeaderNode *>(node);
-        if (!headerNode->physicalModuleName().isEmpty())
-            writer.writeAttribute("module", headerNode->physicalModuleName());
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "module", headerNode->physicalModuleName());
+        writeNonEmpty(writer, "brief", brief);
         writer.writeAttribute("title", headerNode->title());
         writer.writeAttribute("fulltitle", headerNode->fullTitle());
         writer.writeAttribute("subtitle", headerNode->subtitle());
     } break;
     case NodeType::Namespace: {
         const auto *namespaceNode = static_cast<const NamespaceNode *>(node);
-        if (!namespaceNode->physicalModuleName().isEmpty())
-            writer.writeAttribute("module", namespaceNode->physicalModuleName());
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "module", namespaceNode->physicalModuleName());
+        writeNonEmpty(writer, "brief", brief);
+        writeNonEmpty(writer, "whereDocumented", namespaceNode->whereDocumented());
     } break;
     case NodeType::QmlValueType:
     case NodeType::QmlType: {
         const auto *qmlTypeNode = static_cast<const QmlTypeNode *>(node);
+        writeNonEmpty(writer, "title", qmlTypeNode->title());
+        writeNonEmpty(writer, "fulltitle", qmlTypeNode->fullTitle());
+        writeNonEmpty(writer, "subtitle", qmlTypeNode->subtitle());
         if (qmlTypeNode->isSingleton())
             writer.writeAttribute("singleton", "true");
         if (qmlTypeNode->isUncreatable())
             writer.writeAttribute("uncreatable", "true");
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "brief", brief);
+        if (ClassNode *cn = qmlTypeNode->classNode()) {
+            writer.writeAttribute("class", cn->fullDocumentName());
+        }
     } break;
     case NodeType::Page:
     case NodeType::Example:
@@ -1135,11 +1223,10 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
             writer.writeAttribute("subtype", (static_cast<PageNode*>(node)->isAttribution() ? "attribution" : "page"));
 
         const auto *pageNode = static_cast<const PageNode *>(node);
-        writer.writeAttribute("title", pageNode->title());
-        writer.writeAttribute("fulltitle", pageNode->fullTitle());
-        writer.writeAttribute("subtitle", pageNode->subtitle());
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "title", pageNode->title());
+        writeNonEmpty(writer, "fulltitle", pageNode->fullTitle());
+        writeNonEmpty(writer, "subtitle", pageNode->subtitle());
+        writeNonEmpty(writer, "brief", brief);
     } break;
     case NodeType::Group:
     case NodeType::Module:
@@ -1147,13 +1234,10 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
     case NodeType::Concept: {
         const auto *collectionNode = static_cast<const CollectionNode *>(node);
         writer.writeAttribute("seen", collectionNode->wasSeen() ? "true" : "false");
-        writer.writeAttribute("title", collectionNode->title());
-        if (!collectionNode->subtitle().isEmpty())
-            writer.writeAttribute("subtitle", collectionNode->subtitle());
-        if (!collectionNode->physicalModuleName().isEmpty())
-            writer.writeAttribute("module", collectionNode->physicalModuleName());
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "title", collectionNode->title());
+        writeNonEmpty(writer, "subtitle", collectionNode->subtitle());
+        writeNonEmpty(writer, "module", collectionNode->physicalModuleName());
+        writeNonEmpty(writer, "brief", brief);
     } break;
     case NodeType::QmlProperty: {
         auto *qmlPropertyNode = static_cast<QmlPropertyNode *>(node);
@@ -1162,8 +1246,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         writer.writeAttribute("writable", qmlPropertyNode->isReadOnly() ? "false" : "true");
         if (qmlPropertyNode->isRequired())
             writer.writeAttribute("required", "true");
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "brief", brief);
     } break;
     case NodeType::Property: {
         const auto *propertyNode = static_cast<const PropertyNode *>(node);
@@ -1179,8 +1262,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
 
         writer.writeAttribute("dataType", propertyNode->dataType());
 
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "brief", brief);
         // Property access function names
         for (qsizetype i{0}; i < (qsizetype)PropertyNode::FunctionRole::NumFunctionRoles; ++i) {
             auto role{(PropertyNode::FunctionRole)i};
@@ -1195,8 +1277,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         const auto *variableNode = static_cast<const VariableNode *>(node);
         writer.writeAttribute("type", variableNode->dataType());
         writer.writeAttribute("static", variableNode->isStatic() ? "true" : "false");
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "brief", brief);
     } break;
     case NodeType::QmlEnum:
     case NodeType::Enum: {
@@ -1213,8 +1294,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
             writer.writeAttribute("name", item.name());
             if (node->isEnumType(Genus::CPP))
                 writer.writeAttribute("value", item.value());
-            if (!item.since().isEmpty())
-                writer.writeAttribute("since", item.since());
+            writeNonEmpty(writer, "since", item.since());
             writer.writeEndElement(); // value
         }
     } break;
@@ -1254,18 +1334,17 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
             }
         }
     }
-    // WebXMLGenerator - skip the nested <page> elements for example
-    // files/images, as the generator produces them separately
-    if (node->isExample() && m_gen->format() != QLatin1String("WebXML")) {
+    // Some callers serialize example files and images separately.
+    if (node->isExample()
+        && context.exampleEntries == IndexSerializationContext::ExampleEntries::Inline) {
+        Q_ASSERT(context.exampleFileLocation);
         const auto *exampleNode = static_cast<const ExampleNode *>(node);
-        const QString project = Generator::defaultModuleName();
-        const QString fileExt = m_gen->fileExtension();
         const auto &files = exampleNode->files();
         const auto &images = exampleNode->images();
         for (const QString &file : files) {
             writer.writeStartElement("page");
             writer.writeAttribute("name", file);
-            writer.writeAttribute("href", Utilities::linkForExampleFile(file, project, fileExt));
+            writer.writeAttribute("href", context.exampleFileLocation(file));
             writer.writeAttribute("status", "active");
             writer.writeAttribute("subtype", "file");
             writer.writeAttribute("title", "");
@@ -1276,7 +1355,7 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
         for (const QString &file : images) {
             writer.writeStartElement("page");
             writer.writeAttribute("name", file);
-            writer.writeAttribute("href", Utilities::linkForExampleFile(file, project, fileExt));
+            writer.writeAttribute("href", context.exampleFileLocation(file));
             writer.writeAttribute("status", "active");
             writer.writeAttribute("subtype", "image");
             writer.writeAttribute("title", "");
@@ -1289,19 +1368,20 @@ bool QDocIndexFiles::generateIndexSection(QXmlStreamWriter &writer, Node *node,
     if (post)
         post->append(writer, node);
 
-    post_ = post;
     return true;
 }
 
 /*!
-  This function writes a <function> element for \a fn to the
-  index file using \a writer.
+  Writes a <function> element for \a fn using \a writer. The \a context
+  supplies its href and inclusion policy, \a state numbers related nodes,
+  and \a post, if supplied, extends the element before it closes.
  */
-void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionNode *fn)
+void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionNode *fn,
+                                           const IndexSerializationContext &context, WriteState &state,
+                                           IndexSectionWriter *post)
 {
-    const InclusionPolicy policy = Config::instance().createInclusionPolicy();
-    const NodeContext context = fn->createContext();
-    if (!InclusionFilter::isPubliclyVisible(policy, context))
+    const NodeContext nodeContext = fn->createContext();
+    if (!InclusionFilter::isPubliclyVisible(context.inclusionPolicy, nodeContext))
         return;
 
     const QString objName = fn->name();
@@ -1311,18 +1391,16 @@ void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionN
     const QString fullName = fn->fullDocumentName();
     if (fullName != objName)
         writer.writeAttribute("fullname", fullName);
-    const QString href = m_gen->fullDocumentLocation(fn);
-    if (!href.isEmpty())
-        writer.writeAttribute("href", href);
+    const QString href = context.documentLocation(fn);
+    writeNonEmpty(writer, "href", href);
     if (fn->threadSafeness() != Node::UnspecifiedSafeness)
         writer.writeAttribute("threadsafety", getThreadSafenessString(fn->threadSafeness()));
     writer.writeAttribute("status", getStatusString(fn->status()));
     writer.writeAttribute("access", getAccessString(fn->access()));
 
     const Location &declLocation = fn->declLocation();
-    if (!declLocation.fileName().isEmpty())
-        writer.writeAttribute("location", declLocation.fileName());
-    if (m_storeLocationInfo && !declLocation.filePath().isEmpty()) {
+    writeNonEmpty(writer, "location", declLocation.fileName());
+    if (context.storeLocationInfo && !declLocation.filePath().isEmpty()) {
         writer.writeAttribute("filepath", declLocation.filePath());
         writer.writeAttribute("lineno", QString("%1").arg(declLocation.lineNo()));
     }
@@ -1332,9 +1410,8 @@ void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionN
     if (fn->hasDoc() && fn->doc().isAutoGenerated())
         writer.writeAttribute("auto-generated", "true");
     if (fn->isRelatedNonmember())
-        writer.writeAttribute("related", QString::number(indexForNode(fn)));
-    if (!fn->since().isEmpty())
-        writer.writeAttribute("since", fn->since());
+        writer.writeAttribute("related", QString::number(indexForNode(fn, state)));
+    writeNonEmpty(writer, "since", fn->since());
 
     const QString brief = fn->doc().trimmedBriefText(fn->name()).toString();
     writer.writeAttribute("meta", fn->metanessString());
@@ -1363,7 +1440,7 @@ void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionN
 
         if (auto noexcept_info = fn->getNoexcept()) {
             writer.writeAttribute("noexcept", "true");
-            if (!(*noexcept_info).isEmpty()) writer.writeAttribute("noexcept_expression", *noexcept_info);
+            writeNonEmpty(writer, "noexcept_expression", *noexcept_info);
         }
 
         if (const auto &trailing_requires = fn->trailingRequiresClause(); trailing_requires && !trailing_requires->isEmpty())
@@ -1406,8 +1483,7 @@ void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionN
         writer.writeAttribute("declaredtype", declared_return_type.value());
 
     if (fn->isCppNode()) {
-        if (!brief.isEmpty())
-            writer.writeAttribute("brief", brief);
+        writeNonEmpty(writer, "brief", brief);
 
         /*
         Note: The "signature" attribute is written to the
@@ -1434,8 +1510,8 @@ void QDocIndexFiles::generateFunctionSection(QXmlStreamWriter &writer, FunctionN
     writeTargets(writer, fn);
 
     // Append to the section if the callback object was set
-    if (post_)
-        post_->append(writer, fn);
+    if (post)
+        post->append(writer, fn);
 
     writer.writeEndElement(); // function
 }
@@ -1477,27 +1553,43 @@ QString QDocIndexFiles::appendAttributesToSignature(const FunctionNode *fn) cons
   If a function element represents an overload, it has an
   \c overload attribute set to \c true and an \c {overload-number}
   attribute set to the function's overload number.
+
+  The \a context supplies publication locations and inclusion policy.
+  The \a state preserves related-node numbering across the aggregate;
+  \a post, if supplied, extends each function element.
  */
-void QDocIndexFiles::generateFunctionSections(QXmlStreamWriter &writer, Aggregate *aggregate)
+void QDocIndexFiles::generateFunctionSections(QXmlStreamWriter &writer, Aggregate *aggregate,
+                                            const IndexSerializationContext &context, WriteState &state,
+                                            IndexSectionWriter *post)
 {
     for (auto functions : std::as_const(aggregate->functionMap())) {
         std::for_each(functions.begin(), functions.end(),
-            [this,&writer](FunctionNode *fn) {
-                generateFunctionSection(writer, fn);
+            [this, &writer, &context, &state, post](FunctionNode *fn) {
+                generateFunctionSection(writer, fn, context, state, post);
             }
         );
     }
 }
 
+static NodeList sortedNonFunctionChildren(const Aggregate *aggregate)
+{
+    auto children = aggregate->nonFunctionChildren();
+    std::sort(children.begin(), children.end(), Node::nodeLessThan);
+    return children;
+}
+
 /*!
-  Generate index sections for the child nodes of the given \a node
-  using the \a writer specified. The \a generator is used to compute
-  document locations for hrefs.
+  Generates a section for \a node and recursively serializes its children
+  using \a writer. The \a context supplies publication locations and
+  inclusion policy. The \a state preserves related-node numbering and
+  identifies the primary root whose traversal ends with collection and
+  proxy sections. If supplied, \a post extends each section.
 */
 void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
-                                           const Generator *generator, IndexSectionWriter *post)
+                                           const IndexSerializationContext &context, WriteState &state,
+                                           IndexSectionWriter *post)
 {
-    Q_ASSERT(generator);
+    Q_ASSERT(context.documentLocation);
 
     /*
       Note that groups, modules, QML modules, and proxies are written
@@ -1507,22 +1599,21 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
         node->isQmlModule() || node->isProxyNode())
         return;
 
-    const InclusionPolicy policy = Config::instance().createInclusionPolicy();
-    const NodeContext context = node->createContext();
-    if (!InclusionFilter::isPubliclyVisible(policy, context))
+    const NodeContext nodeContext = node->createContext();
+    if (!InclusionFilter::isPubliclyVisible(context.inclusionPolicy, nodeContext))
         return;
 
-    if (generateIndexSection(writer, node, generator, post)) {
+    if (generateIndexSection(writer, node, context, state, post)) {
         if (node->isAggregate()) {
             auto *aggregate = static_cast<Aggregate *>(node);
             // First write the function children, then write the nonfunction children.
-            generateFunctionSections(writer, aggregate);
-            const auto &nonFunctionList = aggregate->nonfunctionList();
-            for (auto *node : nonFunctionList)
-                generateIndexSections(writer, node, generator, post);
+            generateFunctionSections(writer, aggregate, context, state, post);
+            auto nonFunctionChildren = sortedNonFunctionChildren(aggregate);
+            for (auto *node : nonFunctionChildren)
+                generateIndexSections(writer, node, context, state, post);
         }
 
-        if (node == root_) {
+        if (node == state.root) {
             /*
               We wait until the end of the index file to output the group, module,
               QML module, and proxy nodes. By outputting them at the end, when we read
@@ -1533,7 +1624,7 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
             const CNMap &groups = m_qdb->groups();
             if (!groups.isEmpty()) {
                 for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
-                    if (generateIndexSection(writer, it.value(), generator, post))
+                    if (generateIndexSection(writer, it.value(), context, state, post))
                         writer.writeEndElement();
                 }
             }
@@ -1541,7 +1632,7 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
             const CNMap &modules = m_qdb->modules();
             if (!modules.isEmpty()) {
                 for (auto it = modules.constBegin(); it != modules.constEnd(); ++it) {
-                    if (generateIndexSection(writer, it.value(), generator, post))
+                    if (generateIndexSection(writer, it.value(), context, state, post))
                         writer.writeEndElement();
                 }
             }
@@ -1549,7 +1640,7 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
             const CNMap &qmlModules = m_qdb->qmlModules();
             if (!qmlModules.isEmpty()) {
                 for (auto it = qmlModules.constBegin(); it != qmlModules.constEnd(); ++it) {
-                    if (generateIndexSection(writer, it.value(), generator, post))
+                    if (generateIndexSection(writer, it.value(), context, state, post))
                         writer.writeEndElement();
                 }
             }
@@ -1557,17 +1648,18 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
             const CNMap &concepts = m_qdb->concepts();
             if (!concepts.isEmpty()) {
                 for (auto it = concepts.constBegin(); it != concepts.constEnd(); ++it) {
-                    if (generateIndexSection(writer, it.value(), generator, post))
+                    if (generateIndexSection(writer, it.value(), context, state, post))
                         writer.writeEndElement();
                 }
             }
 
             for (auto *p : m_qdb->primaryTree()->proxies()) {
-                if (generateIndexSection(writer, p, generator, post)) {
+                if (generateIndexSection(writer, p, context, state, post)) {
                     auto aggregate = static_cast<Aggregate *>(p);
-                    generateFunctionSections(writer, aggregate);
-                    for (auto *n : aggregate->nonfunctionList())
-                        generateIndexSections(writer, n, generator, post);
+                    generateFunctionSections(writer, aggregate, context, state, post);
+                    auto nonFunctionChildren = sortedNonFunctionChildren(aggregate);
+                    for (auto *n : nonFunctionChildren)
+                        generateIndexSections(writer, n, context, state, post);
                     writer.writeEndElement();
                 }
             }
@@ -1581,21 +1673,25 @@ void QDocIndexFiles::generateIndexSections(QXmlStreamWriter &writer, Node *node,
   Writes a qdoc module index in XML to a file named \a fileName.
   \a url is the \c url attribute of the <INDEX> element.
   \a title is the \c title attribute of the <INDEX> element.
-  \a hrefGenerator is the generator to use for computing document locations
-  and file extensions. Must not be null.
+  \a context supplies publication locations, the project identity, and
+  serialization policy. A fresh write state keeps this export's related-node
+  numbering independent of earlier output.
  */
 void QDocIndexFiles::generateIndex(const QString &fileName, const QString &url,
-                                   const QString &title, const Generator *hrefGenerator)
+                                   const QString &title, const IndexSerializationContext &context)
 {
-    Q_ASSERT(hrefGenerator);
-    m_gen = hrefGenerator;
+    Q_ASSERT(context.documentLocation);
 
     QFile file(fileName);
     if (!file.open(QFile::WriteOnly | QFile::Text))
         return;
 
     qCDebug(lcQdoc) << "Writing index file:" << fileName;
-    m_relatedNodes.clear();
+
+    // Related-node numbering belongs to this export, not earlier WebXML output.
+    WriteState state;
+    state.root = m_qdb->primaryTreeRoot();
+
     QXmlStreamWriter writer(&file);
     writer.setAutoFormatting(true);
     writer.writeStartDocument();
@@ -1605,13 +1701,11 @@ void QDocIndexFiles::generateIndex(const QString &fileName, const QString &url,
     writer.writeAttribute("url", url);
     writer.writeAttribute("title", title);
     writer.writeAttribute("version", m_qdb->version());
-    writer.writeAttribute("project", Config::instance().get(CONFIG_PROJECT).asString());
+    writer.writeAttribute("project", context.project);
 
-    root_ = m_qdb->primaryTreeRoot();
-    if (!root_->tree()->indexTitle().isEmpty())
-        writer.writeAttribute("indexTitle", root_->tree()->indexTitle());
+    writeNonEmpty(writer, "indexTitle", state.root->tree()->indexTitle());
 
-    generateIndexSections(writer, root_, m_gen, nullptr);
+    generateIndexSections(writer, state.root, context, state);
 
     writer.writeEndElement(); // INDEX
     writer.writeEndElement(); // QDOCINDEX

@@ -139,19 +139,15 @@ namespace qdesigner_internal
     }
 
 
-    QString DesignerMetaEnum::toString(int value, SerializationMode sm, bool *ok) const
+    std::optional<QString> DesignerMetaEnum::toString(int value, SerializationMode sm) const
     {
         // find value
-        bool valueOk;
-        const QString item = valueToKey(value, &valueOk);
-        if (ok)
-            *ok = valueOk;
-
-        if (!valueOk)
-            return item;
+        const auto item = valueToKey(value);
+        if (!item)
+            return std::nullopt;
 
         QString qualifiedItem;
-        appendQualifiedName(item, sm, qualifiedItem);
+        appendQualifiedName(*item, sm, qualifiedItem);
         return qualifiedItem;
     }
 
@@ -168,6 +164,14 @@ namespace qdesigner_internal
                                            "'%1' could not be converted to an enumeration value of type '%2'.")
                                            .arg(s, enumName());
     }
+
+    std::optional<int> DesignerMetaEnum::parseEnum(const QString &s) const
+    {
+        QStringView value{s};
+        if (!trimValue(&value))
+            return std::nullopt;
+        return keyToValue(value);
+    }
     // -------------- DesignerMetaFlags
     DesignerMetaFlags::DesignerMetaFlags(const QString &enumName, const QString &scope,
                                          const QString &separator) :
@@ -179,7 +183,8 @@ namespace qdesigner_internal
     {
         QStringList rc;
         const uint v = static_cast<uint>(ivalue);
-        for (auto it = keyToValueMap().begin(), end = keyToValueMap().end(); it != end; ++it)  {
+        const auto &map = canonicalKeyToValueMap();
+        for (auto it = map.begin(), end = map.end(); it != end; ++it)  {
             const uint itemValue = it->second;
             // Check for equality first as flag values can be 0 or -1, too. Takes preference over a bitwise flag
             if (v == itemValue) {
@@ -212,26 +217,21 @@ namespace qdesigner_internal
     }
 
 
-    int DesignerMetaFlags::parseFlags(const QString &s, bool *ok) const
+    std::optional<int> DesignerMetaFlags::parseFlags(const QString &s) const
     {
-        if (s.isEmpty()) {
-            if (ok)
-                *ok = true;
+        QStringView value{s};
+        if (!trimValue(&value))
+            return std::nullopt;
+        if (value.isEmpty())
             return 0;
-        }
         uint flags = 0;
-        bool valueOk = true;
-        const auto keys = QStringView{s}.split(u'|');
+        const auto keys = value.split(u'|');
         for (const auto &key : keys) {
-            const uint flagValue = keyToValue(key, &valueOk);
-            if (!valueOk) {
-                flags = 0;
-                break;
-            }
-            flags |= flagValue;
+            const auto flagValue = keyToValue(key);
+            if (!flagValue)
+                return std::nullopt;
+            flags |= *flagValue;
         }
-        if (ok)
-            *ok = valueOk;
         return static_cast<int>(flags);
     }
 

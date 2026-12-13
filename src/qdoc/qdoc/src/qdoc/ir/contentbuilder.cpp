@@ -78,6 +78,7 @@ namespace IR {
         \li ListItemNumber -- List start number metadata.
         \li NoteLeft, NoteRight -- Note admonition blocks.
         \li WarningLeft, WarningRight -- Warning admonition blocks.
+        \li ImportantLeft, ImportantRight -- Important admonition blocks.
         \li BriefLeft, BriefRight -- Brief exclusion (skipped by default,
             or emitted as Paragraph with BriefHandling::Include).
         \li Link, NavLink -- Explicit links with unresolved target.
@@ -96,6 +97,9 @@ namespace IR {
         \li InlineImage -- Inline image within a paragraph.
         \li ImageText -- Alt text consumed by the preceding Image or
             InlineImage handler.
+        \li CaptionLeft, CaptionRight -- Caption content as a Paragraph
+            block with a figCaption class attribute (the legacy HTML
+            figCaption semantics), typically following an Image.
         \li ListTagLeft, ListTagRight -- Value list tag items (ListItem
             blocks).
         \li SinceTagLeft, SinceTagRight -- Version tag items (skipped).
@@ -299,7 +303,7 @@ const Atom *ContentBuilder::dispatchAtom(const Atom *atom)
         if (atom->type() == Atom::Qml) {
             attrs["language"_L1] = u"qml"_s;
         } else if (atom->type() == Atom::CodeBad) {
-            attrs["language"_L1] = u"cpp"_s;
+            attrs["language"_L1] = u"text"_s;
             attrs["bad"_L1] = true;
         } else if (atom->count() >= 2 && !atom->string(1).isEmpty()) {
             attrs["language"_L1] = atom->string(1);
@@ -348,7 +352,6 @@ const Atom *ContentBuilder::dispatchAtom(const Atom *atom)
         link.href = atom->string();
         link.link = InlineContent::LinkData{ LinkOrigin::Explicit, LinkState::Unresolved };
 
-        // Extract genus and module scope from LinkAtom if available.
         if (atom->isLinkAtom()) {
             // genus() and domain() are non-const but non-mutating;
             // the same const_cast pattern is used in qdocdatabase.cpp.
@@ -359,6 +362,8 @@ const Atom *ContentBuilder::dispatchAtom(const Atom *atom)
                 link.attributes["linkGenus"_L1] = genusStr;
             if (Tree *domain = mutableAtom->domain())
                 link.attributes["linkModule"_L1] = domain->physicalModuleName();
+            if (int flags = mutableAtom->flags())
+                link.attributes["linkFlags"_L1] = flags;
 
             const auto *linkAtom = static_cast<const LinkAtom *>(mutableAtom);
             link.link->sourceLocation = InlineContent::SourceLocation{
@@ -502,6 +507,14 @@ const Atom *ContentBuilder::dispatchAtom(const Atom *atom)
         break;
 
     case Atom::WarningRight:
+        closeBlock();
+        break;
+
+    case Atom::ImportantLeft:
+        openBlock(BlockType::Important);
+        break;
+
+    case Atom::ImportantRight:
         closeBlock();
         break;
 
@@ -673,6 +686,17 @@ const Atom *ContentBuilder::dispatchAtom(const Atom *atom)
     }
 
     case Atom::ImageText:
+        break;
+
+    case Atom::CaptionLeft: {
+        QJsonObject attrs;
+        attrs["class"_L1] = u"figCaption"_s;
+        openBlock(BlockType::Paragraph, attrs);
+        break;
+    }
+
+    case Atom::CaptionRight:
+        closeBlock();
         break;
 
     case Atom::SinceTagLeft:

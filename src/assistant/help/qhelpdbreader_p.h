@@ -1,6 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:significant reason:default
+// Qt-Security score:significant reason:header-decls-only
 
 #ifndef QHELPDBREADER_H
 #define QHELPDBREADER_H
@@ -19,6 +19,8 @@
 #include <QtCore/qbytearray.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qstringlist.h>
+
+#include <functional>
 
 QT_BEGIN_NAMESPACE
 
@@ -58,6 +60,8 @@ public:
     class IndexTable
     {
     public:
+        // Set when the tables were read, so that missing tables aren't mistaken for empty ones.
+        bool valid = false;
         QList<IndexItem> indexItems;
         QList<FileItem> fileItems;
         QList<ContentsItem> contentsItems;
@@ -75,8 +79,11 @@ public:
     QString version() const;
     IndexTable indexTable() const;
     QList<QStringList> filterAttributeSets() const;
-    QMultiMap<QString, QByteArray> filesData(const QStringList &filterAttributes,
-                                             const QString &extensionFilter = {}) const;
+    // Calls the handler for each matching file, decompressing one file at a time.
+    // Stops when the handler returns false. The handler must not use this reader.
+    void filesData(const QStringList &filterAttributes, const QStringList &extensionFilters,
+                   const std::function<bool(const QString &fileName,
+                                            const QByteArray &data)> &handler) const;
     QByteArray fileData(const QString &virtualFolder, const QString &filePath) const;
 
     QStringList customFilters() const;

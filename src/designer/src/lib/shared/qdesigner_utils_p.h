@@ -29,7 +29,9 @@
 #include <QtGui/qicon.h>
 #include <QtGui/qpixmap.h>
 
+#include <algorithm>
 #include <map>
+#include <optional>
 
 QT_BEGIN_NAMESPACE
 
@@ -74,9 +76,9 @@ public:
     MetaEnum() = default;
     void addKey(IntType value, const QString &name);
 
-    QString valueToKey(IntType value, bool *ok = nullptr) const;
+    std::optional<QString> valueToKey(IntType value) const;
     // Ignorant of scopes.
-    IntType keyToValue(QStringView key, bool *ok = nullptr) const;
+    std::optional<IntType> keyToValue(QStringView key) const;
 
     const QString &enumName() const  { return m_enumName; }
     const QString &scope() const     { return m_scope; }
@@ -88,11 +90,20 @@ public:
 protected:
     void appendQualifiedName(const QString &key, SerializationMode sm, QString &target) const;
 
+    const KeyToValueMap &canonicalKeyToValueMap() const { return m_canonicalKeyToValueMap; }
+
+    // Trim the value as a whole and tell whether what remains is free of
+    // whitespace other than plain spaces. uic rejects newlines and tabs within
+    // a value since they would end up verbatim in the generated code, so
+    // accepting them here would load forms that fail to build.
+    static bool trimValue(QStringView *value);
+
 private:
     QString m_enumName;
     QString m_scope;
     QString m_separator;
     KeyToValueMap m_keyToValueMap;
+    KeyToValueMap m_canonicalKeyToValueMap;
     QStringList m_keys;
 };
 
@@ -108,35 +119,45 @@ template <class IntType>
 void MetaEnum<IntType>::addKey(IntType value, const QString &name)
 {
     m_keyToValueMap.insert({name, value});
+    const bool singleBit = value != 0 && (value & (value - IntType(1))) == 0;
+    const auto &m = m_canonicalKeyToValueMap;
+    if (!singleBit
+        || std::none_of(m.cbegin(), m.cend(),
+                        [value](const auto &e) { return e.second == value; })) {
+        m_canonicalKeyToValueMap.insert({name, value});
+    }
     m_keys.append(name);
 }
 
 template <class IntType>
-QString MetaEnum<IntType>::valueToKey(IntType value, bool *ok) const
+std::optional<QString> MetaEnum<IntType>::valueToKey(IntType value) const
 {
-    QString rc;
     for (auto it = m_keyToValueMap.begin(), end = m_keyToValueMap.end(); it != end; ++it)  {
-        if (it->second == value) {
-            rc = it->first;
-            break;
-        }
+        if (it->second == value)
+            return it->first;
     }
-    if (ok)
-        *ok = !rc.isEmpty();
-    return rc;
+    return std::nullopt;
 }
 
 template <class IntType>
-IntType MetaEnum<IntType>::keyToValue(QStringView key, bool *ok) const
+std::optional<IntType> MetaEnum<IntType>::keyToValue(QStringView key) const
 {
+    key = key.trimmed(); // Spaces around the flag separator
     const auto lastSep = key.lastIndexOf(m_separator);
     if (lastSep != -1)
         key = key.sliced(lastSep + m_separator.size());
     const auto it = m_keyToValueMap.find(key);
-    const bool found = it != m_keyToValueMap.end();
-    if (ok)
-        *ok = found;
-    return found ? it->second : IntType(0);
+    if (it == m_keyToValueMap.end())
+        return std::nullopt;
+    return it->second;
+}
+
+template <class IntType>
+bool MetaEnum<IntType>::trimValue(QStringView *value)
+{
+    *value = value->trimmed();
+    return std::none_of(value->cbegin(), value->cend(),
+                        [](QChar c) { return c.isSpace() && c != u' '; });
 }
 
 template <class IntType>
@@ -160,13 +181,13 @@ public:
     DesignerMetaEnum(const QString &name, const QString &scope, const QString &separator);
     DesignerMetaEnum() = default;
 
-    QString toString(int value, SerializationMode sm, bool *ok = nullptr) const;
+    std::optional<QString> toString(int value, SerializationMode sm) const;
 
     QString messageToStringFailed(int value) const;
     QString messageParseFailed(const QString &s) const;
 
     // parse a string (ignorant of scopes)
-    int parseEnum(const QString &s, bool *ok = nullptr) const { return keyToValue(s, ok); }
+    std::optional<int> parseEnum(const QString &s) const;
 };
 
 // -------------- DesignerMetaFlags: Meta type for flags.
@@ -185,7 +206,7 @@ public:
 
     QString messageParseFailed(const QString &s) const;
     // parse a string (ignorant of scopes)
-    int parseFlags(const QString &s, bool *ok = nullptr) const;
+    std::optional<int> parseFlags(const QString &s) const;
 };
 
 // -------------- EnumValue: Returned by the property sheet for enumerations

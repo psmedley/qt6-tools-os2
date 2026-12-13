@@ -15,6 +15,8 @@
 #include "qdocdatabase.h"
 #include "typedefnode.h"
 
+#include <type_traits>
+
 using namespace Qt::Literals::StringLiterals;
 
 QT_BEGIN_NAMESPACE
@@ -233,15 +235,16 @@ std::pair<QString, QString> XmlGenerator::getTableWidthAttr(const Atom *atom)
   Registers an anchor reference and returns a unique
   and cleaned copy of the reference (the one that should be
   used in the output).
-  To ensure unicity throughout the document, this method
-  uses the \a refMap cache.
+  To keep references unique throughout the document, this method
+  uses the \a refMap cache. Anchor IDs are case-sensitive, so refs
+  that differ only in case remain distinct.
  */
 QString XmlGenerator::registerRef(const QString &ref, bool xmlCompliant)
 {
     QString cleanRef = Generator::cleanRef(ref, xmlCompliant);
 
     for (;;) {
-        QString &prevRef = refMap[cleanRef.toLower()];
+        QString &prevRef = refMap[cleanRef];
         if (prevRef.isEmpty()) {
             // This reference has never been met before for this document: register it.
             prevRef = ref;
@@ -382,8 +385,19 @@ QString XmlGenerator::getAutoLink(const Atom *atom, const Node *relative, const 
                                   Genus genus)
 {
     QString ref;
+    *node = nullptr;
 
-    *node = m_qdb->findNodeForAtom(atom, relative, ref, genus);
+    // If there is an overlap between the requested genus and the parent node's genus,
+    // search for nodes with the common genus first. This helps to find more relevant
+    // targets in situations where identically-titled nodes are available.
+    if (genus != Genus::DontCare && relative && relative->genus() != Genus::DontCare) {
+        const Genus common = commonGenusType(genus, relative->genus());
+        if (common != Genus::DontCare)
+            *node = m_qdb->findNodeForAtom(atom, relative, ref, common);
+    }
+
+    if (!(*node))
+        *node = m_qdb->findNodeForAtom(atom, relative, ref, genus);
     if (!(*node))
         return QString();
 

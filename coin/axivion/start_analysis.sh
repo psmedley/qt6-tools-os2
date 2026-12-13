@@ -28,23 +28,37 @@ done <<EOF
 $(grep -rl "$MAGIC" "$ROOT_DIR")
 EOF
 
+if [ -z "$INCLUDE_FILES" ]; then
+    echo "No Security Critical files found; running analysis with an explicit fallback sentinel."
+    INCLUDE_FILES="__NO_FILES_FOUND__"
+fi
+
 export INCLUDE_FILES
 
-for MODULE in qtassistant qtdesigner qthelp qtuitools linguist; do
+# Groups follow the Qt 6 module they build: qthelp (Help module, plus the
+# Assistant app that uses it), qtuitools (UiTools), qtdesigner (Designer) and
+# linguist (Linguist). Binaries with no matching Qt module go into qttoolsapps.
+# Modules that are HEADER_MODULE in CMake (UiPlugin, Tools,
+# QDocCatchConversionsPrivate, QDocCatchGeneratorsPrivate) produce no binary.
+for MODULE in qthelp qtuitools qtdesigner linguist qttoolsapps; do
     export MODULE
     export PLUGINS=""
     export IRNAME=build/$MODULE.ir
-    if [ "$MODULE" == "qtassistant" ]
+    if [ "$MODULE" == "qthelp" ]
     then
-        export TARGET_NAME="build/bin/assistant.ir"
+        TARGET_NAME="build/lib/libQt6Help.so.*.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/assistant.ir"
+        TARGET_NAME="$TARGET_NAME:build/libexec/qhelpgenerator.ir"
+        TARGET_NAME="$TARGET_NAME:build/plugins/help/lib*.so*.ir"
+        export TARGET_NAME
         export PACKAGE="Add-ons"
     elif [ "$MODULE" == "qtdesigner" ]
     then
-        export TARGET_NAME="build/bin/designer.ir"
-        export PACKAGE="Add-ons"
-    elif [ "$MODULE" == "qthelp" ]
-    then
-        export TARGET_NAME="build/lib/libQt6Help.so.*.ir"
+        TARGET_NAME="build/bin/designer.ir"
+        TARGET_NAME="$TARGET_NAME:build/lib/libQt6Designer.so.*.ir"
+        TARGET_NAME="$TARGET_NAME:build/lib/libQt6DesignerComponents.so.*.ir"
+        TARGET_NAME="$TARGET_NAME:build/plugins/designer/lib*.so*.ir"
+        export TARGET_NAME
         export PACKAGE="Add-ons"
     elif [ "$MODULE" == "qtuitools" ]
     then
@@ -52,7 +66,30 @@ for MODULE in qtassistant qtdesigner qthelp qtuitools linguist; do
         export PACKAGE="Add-ons"
     elif [ "$MODULE" == "linguist" ]
     then
-        export TARGET_NAME="build/bin/linguist.ir"
+        TARGET_NAME="build/bin/linguist.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lupdate.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lupdate-pro.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lrelease.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lrelease-pro.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lconvert.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/lcheck.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/ltext2id.ir"
+        export TARGET_NAME
+        export PACKAGE="Add-ons"
+    elif [ "$MODULE" == "qttoolsapps" ]
+    then
+        # Standalone qttools binaries with no matching Qt module. qtattributionsscanner
+        # is installed to libexec. objcnamemangler is macOS-only (not built on Linux).
+        TARGET_NAME="build/bin/qdoc.ir"
+        TARGET_NAME="$TARGET_NAME:build/libexec/qtattributionsscanner.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/qtdiag.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/pixeltool.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/qdbus.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/qdbusviewer.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/kmap2qmap.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/qdistancefieldgenerator.ir"
+        TARGET_NAME="$TARGET_NAME:build/bin/qtplugininfo.ir"
+        export TARGET_NAME
         export PACKAGE="Add-ons"
     fi
     axivion_ci "$@"

@@ -1,12 +1,13 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:significant reason:default
+// Qt-Security score:critical reason:data-parser
 
 #include "qhelpdbreader_p.h"
 #include "qhelp_global.h"
 
 #include <QtCore/qfile.h>
 #include <QtCore/qmap.h>
+#include <QtCore/qset.h>
 #include <QtCore/qvariant.h>
 #include <QtCore/qversionnumber.h>
 #include <QtSql/qsqldatabase.h>
@@ -192,6 +193,10 @@ QHelpDBReader::IndexTable QHelpDBReader::indexTable() const
     if (!m_query)
         return table;
 
+    // Don't let the queries cache the already fetched rows, as all the data is copied
+    // into the table anyway.
+    m_query->setForwardOnly(true);
+
     QMap<int, QString> attributeIds;
     m_query->exec("SELECT DISTINCT Id, Name FROM FilterAttributeTable ORDER BY Id"_L1);
     while (m_query->next())
@@ -236,7 +241,7 @@ QHelpDBReader::IndexTable QHelpDBReader::indexTable() const
     QMap<int, int> originalFileIdToNewFileId;
 
     int filesCount = 0;
-    m_query->exec(
+    const bool filesRead = m_query->exec(
         "SELECT "
             "FileNameTable.FileId, "
             "FileNameTable.Name, "
@@ -244,6 +249,11 @@ QHelpDBReader::IndexTable QHelpDBReader::indexTable() const
         "FROM FileNameTable, FolderTable "
         "WHERE FileNameTable.FolderId = FolderTable.Id "
         "ORDER BY FileId"_L1);
+    if (!filesRead) {
+        m_query->finish();
+        m_query->setForwardOnly(false);
+        return table;
+    }
     while (m_query->next()) {
         const int fileId = m_query->value(0).toInt();
         FileItem fileItem;
@@ -337,13 +347,25 @@ QHelpDBReader::IndexTable QHelpDBReader::indexTable() const
         }
     }
 
+    // The help generator writes a "file not found" entry, which has no folder and no name, and
+    // makes the keywords referencing files missing in the documentation point at it.
+    // Such keywords have no target, so they are left out.
+    QSet<int> fileNotFoundIds;
+    m_query->exec("SELECT FileId FROM FileNameTable WHERE FolderId = 0 AND Name = ''"_L1);
+    while (m_query->next())
+        fileNotFoundIds.insert(m_query->value(0).toInt());
+
     // reindex fileId references
     for (auto it = idToIndexItem.cbegin(), end = idToIndexItem.cend(); it != end; ++it) {
         IndexItem item = it.value();
-        item.fileId = originalFileIdToNewFileId.value(item.fileId);
+        if (fileNotFoundIds.contains(item.fileId))
+            continue;
+        // An unknown file id is kept invalid, it's rejected when registering the index.
+        item.fileId = originalFileIdToNewFileId.value(item.fileId, -1);
         table.indexItems.append(item);
     }
 
+    table.valid = true;
     table.fileItems = idToFileItem.values();
     table.contentsItems = idToContentsItem.values();
 
@@ -351,6 +373,8 @@ QHelpDBReader::IndexTable QHelpDBReader::indexTable() const
         for (int attributeId : std::as_const(usedAttributeIds))
             table.usedFilterAttributes.append(attributeIds.value(attributeId));
     }
+    m_query->finish();
+    m_query->setForwardOnly(false);
     return table;
 }
 
@@ -449,16 +473,22 @@ QStringList QHelpDBReader::filterAttributes(const QString &filterName) const
     return lst;
 }
 
-QMultiMap<QString, QByteArray> QHelpDBReader::filesData(const QStringList &filterAttributes,
-                                                        const QString &extensionFilter) const
+void QHelpDBReader::filesData(const QStringList &filterAttributes,
+                              const QStringList &extensionFilters,
+                              const std::function<bool(const QString &fileName,
+                                                       const QByteArray &data)> &handler) const
 {
     if (!m_query)
-        return {};
+        return;
 
     QString query;
     QString extension;
-    if (!extensionFilter.isEmpty())
-        extension = "AND FileNameTable.Name LIKE \'%.%1\'"_L1.arg(extensionFilter);
+    if (!extensionFilters.isEmpty()) {
+        QStringList conditions;
+        for (const QString &extensionFilter : extensionFilters)
+            conditions.append("FileNameTable.Name LIKE \'%.%1\'"_L1.arg(extensionFilter));
+        extension = "AND (%1)"_L1.arg(conditions.join(" OR "_L1));
+    }
 
     if (filterAttributes.isEmpty()) {
         query =
@@ -493,11 +523,18 @@ QMultiMap<QString, QByteArray> QHelpDBReader::filesData(const QStringList &filte
                             .arg(quote(filterAttributes.at(i)), extension));
         }
     }
+    // Don't let the query cache the already fetched rows, so that only one file is held
+    // in memory at a time.
+    m_query->setForwardOnly(true);
     m_query->exec(query);
-    QMultiMap<QString, QByteArray> result;
-    while (m_query->next())
-        result.insert(m_query->value(0).toString(), qUncompress(m_query->value(1).toByteArray()));
-    return result;
+    while (m_query->next()) {
+        if (!handler(m_query->value(0).toString(),
+                     qUncompress(m_query->value(1).toByteArray()))) {
+            break;
+        }
+    }
+    m_query->finish();
+    m_query->setForwardOnly(false);
 }
 
 QVariant QHelpDBReader::metaData(const QString &name) const

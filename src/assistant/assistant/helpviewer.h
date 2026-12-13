@@ -10,7 +10,9 @@
 #include <QtGui/QFont>
 #include <QtGui/QTextDocument>
 
+#if defined(QT_PRINTSUPPORT_LIB) && !defined(QT_NO_PRINTER)
 #include <QtPrintSupport/QPrinter>
+#endif
 
 #include <QtWidgets/QWidget>
 
@@ -46,7 +48,9 @@ public:
     void reload();
     void setSource(const QUrl &url);
 
-#if QT_CONFIG(printer)
+    void doSetFocus();
+
+#if defined(QT_PRINTSUPPORT_LIB) && !defined(QT_NO_PRINTER)
     void print(QPrinter *printer);
 #endif
 

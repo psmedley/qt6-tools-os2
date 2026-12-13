@@ -3,6 +3,7 @@
 
 #include "tree.h"
 
+#include "anchorid.h"
 #include "classnode.h"
 #include "collectionnode.h"
 #include "config.h"
@@ -15,10 +16,13 @@
 #include "location.h"
 #include "node.h"
 #include "qdocdatabase.h"
+#include "sharedcommentnode.h"
 #include "text.h"
 #include "typedefnode.h"
 #include "utilities.h"
 #include "textutils.h"
+
+#include <utility>
 
 QT_BEGIN_NAMESPACE
 
@@ -550,14 +554,19 @@ const Node *Tree::findNodeForTarget(const QStringList &path, const QString &targ
       base classes/types) over global target maps. This allows inherited members to
       take precedence over unrelated global targets such as section titles in other
       documentation pages. See QTBUG-72107 and QTBUG-141606.
+
+      Documentation authored on a member of a class or QML type, such as a function
+      body or a shared comment, is in the same context as the type's own body, so
+      the member's parent decides.
     */
-    const bool prioritizeHierarchy = start &&
-                                     ((start->isClassNode() && (genus == Genus::CPP || genus == Genus::DontCare)) ||
-                                      (start->isQmlType() && (genus == Genus::QML || genus == Genus::DontCare)));
+    const Node *scope = (start && !start->isAggregate()) ? start->parent() : start;
+    const bool prioritizeHierarchy = scope &&
+                                     ((scope->isClassNode() && (genus == Genus::CPP || genus == Genus::DontCare)) ||
+                                      (scope->isQmlType() && (genus == Genus::QML || genus == Genus::DontCare)));
 
     const TargetRec *result = nullptr;
     if (!prioritizeHierarchy) {
-        result = findUnambiguousTarget(path.join(QLatin1String("::")), genus);
+        result = findUnambiguousTarget(path.join(QLatin1String("::")), genus, start);
         if (result) {
             ref = result->m_ref;
             if (node = set_ref_from_target(result->m_node); node) {
@@ -605,7 +614,7 @@ const Node *Tree::findNodeForTarget(const QStringList &path, const QString &targ
 
     // If we prioritized hierarchy but found nothing, try global targets as fallback
     if (prioritizeHierarchy) {
-        result = findUnambiguousTarget(path.join(QLatin1String("::")), genus);
+        result = findUnambiguousTarget(path.join(QLatin1String("::")), genus, start);
         if (result) {
             ref = result->m_ref;
             if (node = set_ref_from_target(result->m_node); node) {
@@ -898,6 +907,8 @@ void Tree::resolveTargets(Aggregate *root)
     }
 }
 
+static const Atom *nextSection(const Atom *a);
+
 /*!
     \internal
 
@@ -907,10 +918,28 @@ void Tree::addTargetsToTargetMap(Node *node) {
     if (!node || !node->doc().hasTargets())
         return;
 
+    QSet<QString> usedRefs;
+    for (const Atom *heading : node->doc().tableOfContents())
+        usedRefs.insert(refForAtom(heading));
+    if (node->isPageNode())
+        usedRefs.insert("details"_L1);
+
     for (Atom *i : std::as_const(node->doc().targets())) {
-        const QString ref = refForAtom(i);
+        QString ref = refForAtom(i);
         const QString title = i->string();
         if (!ref.isEmpty() && !title.isEmpty()) {
+            const QString rawRef = TextUtils::asAsciiPrintable(title);
+            // A target elsewhere on the page must not reuse a section's id.
+            // A target tied to the following section already shares its anchor.
+            if (i->count() == 1 && usedRefs.contains(rawRef)
+                && (!nextSection(i) || ref != rawRef)) {
+                const QString base = rawRef + "-target"_L1;
+                ref = base;
+                for (int n = 2; usedRefs.contains(ref); ++n)
+                    ref = base + '-'_L1 + QString::number(n);
+                i->append(ref);
+            }
+            usedRefs.insert(ref);
             QString key = TextUtils::asAsciiPrintable(title);
             auto *target = new TargetRec(std::move(ref), TargetRec::Target, node, 2);
             m_nodesByTargetRef.insert(key, target);
@@ -966,6 +995,14 @@ void Tree::populateTocSectionTargetMap(Node *node) {
     QStack<Atom *> tocLevels;
     QSet<QString> anchors;
 
+    // Member documentation is rendered on its parent's page.
+    QString memberRef = node->isPageNode() ? QString() : computeAnchorId(node);
+    if (node->isSharedCommentNode() && memberRef.isEmpty()) {
+        const auto *shared = static_cast<const SharedCommentNode *>(node);
+        if (!shared->collective().isEmpty())
+            memberRef = computeAnchorId(shared->collective().first());
+    }
+
     qsizetype index = 0;
 
     for (Atom *atom: std::as_const(node->doc().tableOfContents())) {
@@ -979,6 +1016,48 @@ void Tree::populateTocSectionTargetMap(Node *node) {
         if (ref.isEmpty() || title.isEmpty())
             continue;
 
+        if (!memberRef.isEmpty() && node->parent() && node->parent()->isAggregate()) {
+            const auto *page = static_cast<const Aggregate *>(node->parent());
+            bool collides = false;
+            for (const Node *sibling : page->childNodes()) {
+                if (sibling == node)
+                    continue;
+                for (const Atom *heading : sibling->doc().tableOfContents()) {
+                    if (TextUtils::asAsciiPrintable(Text::sectionHeading(heading).toString()) == ref) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides)
+                    break;
+            }
+            if (collides)
+                ref = memberRef + '-'_L1 + ref;
+        } else if (node->isAggregate()) {
+            // A class section can otherwise shadow a member's link target.
+            const auto *aggregate = static_cast<const Aggregate *>(node);
+            for (const Node *child : aggregate->childNodes()) {
+                if (computeAnchorId(child) == ref) {
+                    ref += "-section"_L1;
+                    break;
+                }
+            }
+        }
+
+        // Legacy HTML reserves these ids for its page details and signal
+        // summary, independently of the section titles in the source text.
+        if (ref == "details"_L1 && node->isPageNode()) {
+            ref += "-section"_L1;
+        } else if (ref == "signals"_L1 && node->isAggregate()) {
+            const auto *aggregate = static_cast<const Aggregate *>(node);
+            for (const Node *child : aggregate->childNodes()) {
+                if (child->isFunction() && static_cast<const FunctionNode *>(child)->isSignal()) {
+                    ref += "-section"_L1;
+                    break;
+                }
+            }
+        }
+
         if (anchors.contains(ref)) {
             QStringList refParts;
             for (const auto tocLevel : tocLevels)
@@ -989,7 +1068,7 @@ void Tree::populateTocSectionTargetMap(Node *node) {
         }
 
         anchors.insert(ref);
-        if (atom->next(Atom::SectionHeadingLeft))
+        if (atom->next(Atom::SectionHeadingLeft) && atom->next()->count() == 1)
             atom->next()->append(ref);
         ++index;
 
@@ -1028,18 +1107,51 @@ void Tree::addToPageNodeByTitleMap(Node *node) {
 }
 
 /*!
-  Searches for a \a target anchor, matching the given \a genus, and returns
-  the associated TargetRec instance.
+  Finds a target anchor that matches \a target and \a genus. Returns the
+  associated TargetRec instance, or nullptr if no match is found.
+
+  Searches target titles first. If no matching title is found, searches
+  target references.
+
+  For each search, selects a matching target in the following order:
+  \list 1
+      \li Keyword targets.
+      \li Targets whose node is \a start, its parent, or one of its children.
+      \li Other targets.
+  \endlist
+
+  Within each category, prefers targets with lower numeric priority values.
+  If multiple targets have the same rank, returns the first one encountered.
  */
-const TargetRec *Tree::findUnambiguousTarget(const QString &target, Genus genus) const
+const TargetRec *Tree::findUnambiguousTarget(const QString &target, Genus genus, const Node *start) const
 {
+    // Nodes that are the same, children or parents are closely related.
+    auto closelyRelated = [](const Node *n1, const Node *n2) {
+        if (!n1 || !n2)
+            return false;
+        return (n1 == n2) || (n1->parent() == n2) || (n1 == n2->parent());
+    };
+
+    enum class TargetCategory { Keyword, Nearby, Other };
+
+    auto rank = [&](const TargetRec *candidate) {
+        auto category = TargetCategory::Other;
+        if (candidate->m_type == TargetRec::Keyword) {
+            category = TargetCategory::Keyword;
+        } else if (closelyRelated(candidate->m_node, start)) {
+            category = TargetCategory::Nearby;
+        }
+
+        return std::pair{category, candidate->m_priority};
+    };
+
     auto findBestCandidate = [&](const TargetMap &tgtMap, const QString &key) {
         TargetRec *best = nullptr;
         auto [it, end] = tgtMap.equal_range(key);
         while (it != end) {
             TargetRec *candidate = it.value();
-            if ((genus == Genus::DontCare) || (hasCommonGenusType(genus, candidate->genus()))) {
-                if (!best || (candidate->m_priority < best->m_priority))
+            if ((genus == Genus::DontCare) || hasCommonGenusType(genus, candidate->genus())) {
+                if (!best || rank(candidate) < rank(best))
                     best = candidate;
             }
             ++it;
@@ -1106,12 +1218,14 @@ QString Tree::refForAtom(const Atom *atom)
         atom = atom->next();
         [[fallthrough]];
     case Atom::SectionHeadingLeft:
-        if (atom->count() == 2)
+        if (atom->count() >= 2)
             return atom->string(1);
         return TextUtils::asAsciiPrintable(Text::sectionHeading(atom).toString());
     case Atom::Target:
         [[fallthrough]];
     case Atom::Keyword:
+        if (atom->count() >= 2)
+            return atom->string(1);
         if (const auto *section = nextSection(atom))
             return refForAtom(section);
         return TextUtils::asAsciiPrintable(atom->string());

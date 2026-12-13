@@ -33,6 +33,13 @@ The {{ title }} namespace is documented in the module [{{ cppRef.fullNamespaceMo
 {% endif %}
 {% endif %}
 
+{% if status.id == "deprecated" %}
+**This {{ typeNoun }} is deprecated{% if default(deprecatedSince, "") != "" %}{{ " " }}since {{ deprecatedSinceQualified }}{% endif %}. We strongly advise against using it in new code.**
+
+{% else if status.id == "active" and default(deprecatedSince, "") != "" %}
+This {{ typeNoun }} is scheduled for deprecation in version {{ deprecatedSince }}.
+
+{% endif %}
 {% if hasCppRef and cppRef.isInnerClass %}
 {% if default(since, "") != "" %}
 | Key | Value |
@@ -62,10 +69,13 @@ The {{ title }} namespace is documented in the module [{{ cppRef.fullNamespaceMo
 
 {% endif %}
 {% endif %}
-{% if hasCppRef and length(cppRef.comparisonEntries) > 0 %}
+{% if hasCppRef and (existsIn(cppRef, "selfComparisonCategory") or length(cppRef.comparisonEntries) > 0) %}
 
 | Category | Type(s) | Description |
 | --- | --- | --- |
+{% if existsIn(cppRef, "selfComparisonCategory") %}
+| {{ cppRef.selfComparisonCategory }} | {{ title }} | |
+{% endif %}
 {% for entry in cppRef.comparisonEntries %}
 | {{ entry.category }} | {% for t in entry.comparableTypes %}{% if not loop.is_first %}, {% endif %}{{ t }}{% endfor %} | {{ entry.description }} |
 {% endfor %}

@@ -3,12 +3,20 @@
 #include <QtTest/QtTest>
 
 #include <QtCore/QUrl>
+#include <QtCore/QByteArray>
+#include <QtCore/QDataStream>
 #include <QtCore/QFileInfo>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QTemporaryDir>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlQuery>
 
+#include <QtHelp/QHelpContentItem>
 #include <QtHelp/QHelpEngineCore>
+#include <QtHelp/QHelpFilterData>
+#include <QtHelp/QHelpFilterEngine>
+
+using namespace Qt::StringLiterals;
 
 class tst_QHelpEngineCore : public QObject
 {
@@ -18,18 +26,27 @@ private slots:
     void init();
 
     void setupData();
+    void setupDataMissingCollectionFile();
+    void setupDataEmptyCollectionFile();
+    void setupDataReadOnlyLocation();
+    void setupDataInvalidCollectionFile();
+    void readOnlyWrites();
     void collectionFile();
     void setCollectionFile();
     void copyCollectionFile();
+    void collectionSchemaVersion();
 
     void namespaceName();
     void registeredDocumentations();
     void registerDocumentation();
+    void registerDocumentationFailure();
     void unregisterDocumentation();
+    void unregisterDocumentationWithoutFolder();
     void documentationFileName();
 
     void customFilters();
     void removeCustomFilter();
+    void removeCustomFilterFailure();
     void addCustomFilter();
     void filterAttributes();
     void currentFilter();
@@ -46,6 +63,9 @@ private slots:
     void setAutoSaveFilter();
 
     void metaData();
+
+    void requestContentDepths_data();
+    void requestContentDepths();
 
 private:
     QString m_path;
@@ -72,6 +92,157 @@ void tst_QHelpEngineCore::setupData()
 {
     QHelpEngineCore help(m_colFile, 0);
     QCOMPARE(help.setupData(), true);
+}
+
+void tst_QHelpEngineCore::setupDataMissingCollectionFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath(QLatin1String("missing.qhc"));
+
+    QHelpEngineCore help(colFile, nullptr);
+    QVERIFY(help.isReadOnly());
+    QVERIFY(!help.setupData());
+    QVERIFY(!help.error().isEmpty());
+    // A read-only engine must not create the collection file.
+    QVERIFY(!QFile::exists(colFile));
+}
+
+void tst_QHelpEngineCore::setupDataEmptyCollectionFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath(QLatin1String("empty.qhc"));
+    {
+        QFile file(colFile);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+
+    QHelpEngineCore help(colFile, nullptr);
+    QVERIFY(help.isReadOnly());
+    QVERIFY(!help.setupData());
+    QVERIFY(!help.error().isEmpty());
+}
+
+void tst_QHelpEngineCore::setupDataReadOnlyLocation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath(QLatin1String("collection.qhc"));
+    QVERIFY(QFile::copy(m_path + "/data/collection.qhc", colFile));
+
+    // Mimic a documentation set installed into a read-only location: neither the
+    // collection file nor the directory holding it may be written to (QTBUG-72174).
+    // Note that data/collection.qhc is in the old format, without the index tables,
+    // so the engine must not attempt to add them here.
+    QFile::setPermissions(colFile, QFile::ReadOwner);
+    QFile::setPermissions(dir.path(), QFile::ReadOwner | QFile::ExeOwner);
+    // Let QTemporaryDir remove its contents again when going out of scope.
+    const auto permissionGuard = qScopeGuard([&dir, &colFile] {
+        QFile::setPermissions(dir.path(),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QFile::setPermissions(colFile, QFile::ReadOwner | QFile::WriteOwner);
+    });
+
+    // Not every platform and file system enforces the permissions set above, and
+    // the superuser bypasses them altogether. Check for what the test relies on
+    // instead of guessing from the platform or from the user id.
+    QFile probe(dir.filePath(QLatin1String("probe")));
+    if (probe.open(QIODevice::WriteOnly)) {
+        probe.close();
+        probe.remove();
+        QSKIP("The read-only permissions are not enforced in this environment.");
+    }
+
+    const qint64 sizeBefore = QFileInfo(colFile).size();
+    const QStringList entriesBefore = QDir(dir.path()).entryList(QDir::Files, QDir::Name);
+
+    QHelpEngineCore help(colFile, nullptr);
+    QVERIFY(help.isReadOnly());
+    QVERIFY(help.setupData());
+    QVERIFY(help.error().isEmpty());
+    QVERIFY(!help.registeredDocumentations().isEmpty());
+
+    // The collection file must be left untouched, without any journal file next to it.
+    QCOMPARE(QFileInfo(colFile).size(), sizeBefore);
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files, QDir::Name), entriesBefore);
+}
+
+void tst_QHelpEngineCore::setupDataInvalidCollectionFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath(QLatin1String("invalid.qhc"));
+    // A documentation file is an SQLite database, but not a collection file.
+    QVERIFY(QFile::copy(m_path + "/data/test.qch", colFile));
+
+    QHelpEngineCore help(colFile, nullptr);
+    QVERIFY(help.isReadOnly());
+    QVERIFY(!help.setupData());
+    QVERIFY(!help.error().isEmpty());
+}
+
+void tst_QHelpEngineCore::readOnlyWrites()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath(QLatin1String("collection.qhc"));
+    {
+        QHelpEngineCore c(colFile);
+        c.setReadOnly(false);
+        QVERIFY(c.setupData());
+        QVERIFY(c.registerDocumentation(m_path + "/data/qmake-3.3.8.qch"));
+        QVERIFY(c.addCustomFilter("Custom Filter", {"qmake"}));
+        QVERIFY(c.filterEngine()->setFilterData("Filter", {}));
+        QVERIFY(c.setCustomValue("Key", 1));
+    }
+
+    const auto readFile = [&colFile] {
+        QFile file(colFile);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const QByteArray contentsBefore = readFile();
+    QVERIFY(!contentsBefore.isEmpty());
+    const QStringList entriesBefore = QDir(dir.path()).entryList(QDir::Files, QDir::Name);
+
+    {
+        QHelpEngineCore c(colFile);
+        QVERIFY(c.isReadOnly());
+        QVERIFY(c.setupData());
+
+        QVERIFY(!c.registerDocumentation(m_path + "/data/linguist-3.3.8.qch"));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.unregisterDocumentation("trolltech.com.3-3-8.qmake"));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.addCustomFilter("Another Filter", {"qt"}));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.removeCustomFilter("Custom Filter"));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.filterEngine()->setFilterData("Another Filter", {}));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.filterEngine()->removeFilter("Filter"));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.setCustomValue("Key", 2));
+        QVERIFY(!c.error().isEmpty());
+        QVERIFY(!c.removeCustomValue("Key"));
+        QVERIFY(!c.error().isEmpty());
+        QCOMPARE(c.customValue("Key").toInt(), 1);
+
+        // Changing the filters works, but only in memory.
+        QVERIFY(c.filterEngine()->setActiveFilter("Filter"));
+        QCOMPARE(c.filterEngine()->activeFilter(), QString("Filter"));
+        c.setCurrentFilter("Custom Filter");
+        QCOMPARE(c.currentFilter(), QString("Custom Filter"));
+
+        // No journal file is created next to the collection file.
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files, QDir::Name), entriesBefore);
+    }
+    QCOMPARE(readFile(), contentsBefore);
+
+    QHelpEngineCore c(colFile);
+    QVERIFY(c.setupData());
+    QCOMPARE(c.filterEngine()->activeFilter(), QString());
+    QCOMPARE(c.currentFilter(), QString());
 }
 
 void tst_QHelpEngineCore::collectionFile()
@@ -151,6 +322,77 @@ void tst_QHelpEngineCore::copyCollectionFile()
     QSqlDatabase::removeDatabase("testdb");
 }
 
+void tst_QHelpEngineCore::collectionSchemaVersion()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const auto execQuery = [](const QString &colFile, const QString &statement) {
+        const QString connectionName = "collectionSchemaVersion";
+        int result = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            db.setDatabaseName(colFile);
+            if (db.open()) {
+                QSqlQuery query(db);
+                if (query.exec(statement))
+                    result = query.next() ? query.value(0).toInt() : 0;
+            }
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+        return result;
+    };
+
+    // A new collection file gets the current version.
+    const QString newColFile = dir.filePath("new.qhc");
+    {
+        QHelpEngineCore c(newColFile);
+        c.setReadOnly(false);
+        QVERIFY(c.setupData());
+        QVERIFY(c.registerDocumentation(m_path + "/data/qmake-3.3.8.qch"));
+    }
+    QCOMPARE(execQuery(newColFile, "PRAGMA user_version"), 1);
+
+    // A collection file without a version is upgraded.
+    QCOMPARE(execQuery(m_colFile, "PRAGMA user_version"), 0);
+    {
+        QHelpEngineCore c(m_colFile);
+        c.setReadOnly(false);
+        QVERIFY(c.setupData());
+        QCOMPARE(c.registeredDocumentations().size(), 3);
+
+        // A copy gets the current version.
+        const QString copiedColFile = dir.filePath("copy.qhc");
+        QVERIFY(c.copyCollectionFile(copiedColFile));
+        QCOMPARE(execQuery(copiedColFile, "PRAGMA user_version"), 1);
+    }
+    QCOMPARE(execQuery(m_colFile, "PRAGMA user_version"), 1);
+
+    // A collection file of a newer version is refused.
+    const QString newerColFile = dir.filePath("newer.qhc");
+    QVERIFY(QFile::copy(newColFile, newerColFile));
+    QCOMPARE(execQuery(newerColFile, "PRAGMA user_version = 2"), 0);
+    for (const bool readOnly : {false, true}) {
+        QHelpEngineCore c(newerColFile);
+        c.setReadOnly(readOnly);
+        QCOMPARE(c.setupData(), false);
+        QVERIFY(!c.error().isEmpty());
+    }
+
+    // Missing tables of a collection file of the current version are recreated.
+    QCOMPARE(execQuery(newColFile, "DROP TABLE VersionFilter"), 0);
+    {
+        QHelpEngineCore c(newColFile);
+        c.setReadOnly(false);
+        QVERIFY(c.setupData());
+        QCOMPARE(c.registeredDocumentations().size(), 1);
+    }
+    QCOMPARE(execQuery(newColFile, "SELECT COUNT(*) FROM sqlite_master "
+                                   "WHERE type = 'table' AND name = 'VersionFilter'"), 1);
+    QVERIFY(execQuery(newColFile, "SELECT COUNT(*) FROM FileNameTable") > 0);
+    QCOMPARE(execQuery(newColFile, "PRAGMA user_version"), 1);
+}
+
 void tst_QHelpEngineCore::namespaceName()
 {
     QCOMPARE(QHelpEngineCore::namespaceName(m_path + "/data/qmake-3.3.8.qch"),
@@ -208,6 +450,41 @@ void tst_QHelpEngineCore::registerDocumentation()
     QSqlDatabase::removeDatabase("testdb");
 }
 
+void tst_QHelpEngineCore::registerDocumentationFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath("register.qhc");
+
+    QHelpEngineCore c(colFile);
+    c.setReadOnly(false);
+    QVERIFY(c.setupData());
+
+    const auto execQuery = [&colFile](const QString &statement) {
+        const QString connectionName = "registerDocumentationFailure";
+        int result = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            db.setDatabaseName(colFile);
+            if (db.open()) {
+                QSqlQuery query(db);
+                if (query.exec(statement))
+                    result = query.next() ? query.value(0).toInt() : 0;
+            }
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+        return result;
+    };
+    // Makes the registration fail after the namespace was added.
+    QCOMPARE(execQuery("DROP TABLE TimeStampTable"), 0);
+
+    QCOMPARE(c.registerDocumentation(m_path + "/data/qmake-3.3.8.qch"), false);
+    QVERIFY(c.registeredDocumentations().isEmpty());
+    QCOMPARE(execQuery("SELECT COUNT(*) FROM NamespaceTable"), 0);
+    QCOMPARE(execQuery("SELECT COUNT(*) FROM FolderTable"), 0);
+    QCOMPARE(execQuery("SELECT COUNT(*) FROM FileNameTable"), 0);
+}
+
 void tst_QHelpEngineCore::unregisterDocumentation()
 {
     QHelpEngineCore c(m_colFile);
@@ -217,6 +494,51 @@ void tst_QHelpEngineCore::unregisterDocumentation()
     c.unregisterDocumentation("trolltech.com.3-3-8.qmake");
     QCOMPARE(c.registeredDocumentations().size(), 2);
     QCOMPARE(c.unregisterDocumentation("noexisting"), false);
+}
+
+void tst_QHelpEngineCore::unregisterDocumentationWithoutFolder()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString colFile = dir.filePath("unregister.qhc");
+    const QString ns = "trolltech.com.3-3-8.qmake";
+    const QString orphanNs = "orphan.namespace";
+
+    {
+        QHelpEngineCore c(colFile);
+        c.setReadOnly(false);
+        QVERIFY(c.setupData());
+        QVERIFY(c.registerDocumentation(m_path + "/data/qmake-3.3.8.qch"));
+    }
+
+    const auto execQuery = [&colFile](const QString &statement) {
+        const QString connectionName = "unregisterDocumentationWithoutFolder";
+        int result = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            db.setDatabaseName(colFile);
+            if (db.open()) {
+                QSqlQuery query(db);
+                if (query.exec(statement))
+                    result = query.next() ? query.value(0).toInt() : 0;
+            }
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+        return result;
+    };
+    // A namespace left behind by a registration that failed before adding its folder.
+    QCOMPARE(execQuery("INSERT INTO NamespaceTable VALUES(NULL, '%1', 'orphan.qch')"_L1
+                       .arg(orphanNs)), 0);
+    const int fileCount = execQuery("SELECT COUNT(*) FROM FileNameTable");
+    QVERIFY(fileCount > 0);
+
+    QHelpEngineCore c(colFile);
+    c.setReadOnly(false);
+    QVERIFY(c.setupData());
+    QCOMPARE(c.unregisterDocumentation(orphanNs), false);
+    QCOMPARE(execQuery("SELECT COUNT(*) FROM NamespaceTable"), 2);
+    QCOMPARE(execQuery("SELECT COUNT(*) FROM FileNameTable"), fileCount);
+    QCOMPARE(c.registeredDocumentations(), QStringList(ns));
 }
 
 void tst_QHelpEngineCore::documentationFileName()
@@ -248,6 +570,7 @@ void tst_QHelpEngineCore::customFilters()
 void tst_QHelpEngineCore::removeCustomFilter()
 {
     QHelpEngineCore help(m_colFile, 0);
+    help.setReadOnly(false);
     QCOMPARE(help.setupData(), true);
     help.removeCustomFilter("Custom Filter 1");
     QStringList custom = help.customFilters();
@@ -255,9 +578,38 @@ void tst_QHelpEngineCore::removeCustomFilter()
     QCOMPARE((bool)custom.contains("Custom Filter 1"), false);
 }
 
+void tst_QHelpEngineCore::removeCustomFilterFailure()
+{
+    const auto execQuery = [this](const QString &statement) {
+        const QString connectionName = "removeCustomFilterFailure";
+        int result = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            db.setDatabaseName(m_colFile);
+            if (db.open()) {
+                QSqlQuery query(db);
+                if (query.exec(statement))
+                    result = query.next() ? query.value(0).toInt() : 0;
+            }
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+        return result;
+    };
+
+    QHelpEngineCore help(m_colFile, 0);
+    help.setReadOnly(false);
+    QCOMPARE(help.setupData(), true);
+    // Makes removing the filter attributes of the filter fail.
+    QCOMPARE(execQuery("DROP TABLE FilterTable"), 0);
+
+    QCOMPARE(help.removeCustomFilter("Custom Filter 1"), false);
+    QVERIFY(help.customFilters().contains("Custom Filter 1"));
+}
+
 void tst_QHelpEngineCore::addCustomFilter()
 {
     QHelpEngineCore help(m_colFile, 0);
+    help.setReadOnly(false);
     QCOMPARE(help.setupData(), true);
     help.addCustomFilter("Qt Tools", QStringList() << "tools" << "qt");
     QStringList custom = help.customFilters();
@@ -288,6 +640,7 @@ void tst_QHelpEngineCore::currentFilter()
 void tst_QHelpEngineCore::setCurrentFilter()
 {
     QHelpEngineCore help(m_colFile, 0);
+    help.setReadOnly(false);
     QCOMPARE(help.setupData(), true);
     QCOMPARE(help.currentFilter(), QString("unfiltered"));
     help.setCurrentFilter("qmake Manual");
@@ -366,6 +719,7 @@ void tst_QHelpEngineCore::customValue()
 void tst_QHelpEngineCore::setCustomValue()
 {
     QHelpEngineCore help(m_colFile, 0);
+    help.setReadOnly(false);
     QCOMPARE(help.setupData(), true);
     QCOMPARE(help.setCustomValue("Test", 3), true);
     QCOMPARE(help.customValue("Test").toInt(), 3);
@@ -397,6 +751,88 @@ void tst_QHelpEngineCore::metaData()
         QString("Digia Plc and/or its subsidiary(-ies)"));
     QCOMPARE(QHelpEngineCore::metaData(m_path + "/data/test.qch", "notExisting").isValid(),
         false);
+}
+
+void tst_QHelpEngineCore::requestContentDepths_data()
+{
+    QTest::addColumn<QList<int>>("depths");
+    QTest::addColumn<QString>("expectedTree");
+
+    // Items are titled A, B, C, ... in order. The tree is written as title(children).
+    QTest::newRow("valid") << QList<int>{0, 1, 2, 1, 0} << "A(B(C),D),E";
+    QTest::newRow("gap") << QList<int>{0, 2, 2, 1} << "A(B,C,D)";
+    QTest::newRow("first-deep") << QList<int>{2, 0} << "A,B";
+    QTest::newRow("first-deep-children") << QList<int>{2, 3, 1} << "A(B),C";
+    QTest::newRow("negative") << QList<int>{0, 1, -5, 1} << "A(B),C(D)";
+    QTest::newRow("gap-back-into-gap") << QList<int>{0, 3, 2} << "A(B,C)";
+    QTest::newRow("gap-then-deeper") << QList<int>{0, 3, 4, 1, 2} << "A(B(C),D(E))";
+    QTest::newRow("gap-inside") << QList<int>{0, 1, 3, 2} << "A(B(C,D))";
+    QTest::newRow("gap-inside2") << QList<int>{0, 1, 3, 1} << "A(B(C),D)";
+    QTest::newRow("huge") << QList<int>{0, std::numeric_limits<int>::max(), 1} << "A(B,C)";
+    QTest::newRow("huge-nested") << QList<int>{0, 1, std::numeric_limits<int>::max(), 2}
+                                 << "A(B(C,D))";
+    QTest::newRow("huge-first") << QList<int>{std::numeric_limits<int>::max(), 1} << "A,B";
+}
+
+static QString childrenToString(const QHelpContentItem *item)
+{
+    QStringList children;
+    for (int i = 0; i < item->childCount(); ++i) {
+        const QHelpContentItem *child = item->child(i);
+        QString str = child->title();
+        if (child->childCount())
+            str += u'(' + childrenToString(child) + u')';
+        children.append(str);
+    }
+    return children.join(u',');
+}
+
+void tst_QHelpEngineCore::requestContentDepths()
+{
+    QFETCH(QList<int>, depths);
+    QFETCH(QString, expectedTree);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString qchFile = dir.filePath("test.qch");
+    QVERIFY(QFile::copy(m_path + "/data/test.qch", qchFile));
+    QVERIFY(QFile::setPermissions(qchFile, QFile::WriteUser | QFile::ReadUser));
+
+    QByteArray contents;
+    {
+        QDataStream s(&contents, QIODevice::WriteOnly);
+        for (int i = 0; i < depths.size(); ++i) {
+            const QString title(QChar(u'A' + i));
+            s << depths.at(i) << QString(title + ".html") << title;
+        }
+    }
+
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "depthsdb");
+        const auto cleanup = qScopeGuard([&db] {
+            db.close();
+            db = {};
+            QSqlDatabase::removeDatabase("depthsdb");
+        });
+        db.setDatabaseName(qchFile);
+        QVERIFY(db.open());
+        QSqlQuery query(db);
+        QVERIFY(query.exec("DELETE FROM ContentsTable WHERE Id != 1"));
+        QVERIFY(query.prepare("UPDATE ContentsTable SET Data = ? WHERE Id = 1"));
+        query.addBindValue(contents);
+        QVERIFY(query.exec());
+    }
+
+    QHelpEngineCore help(dir.filePath("collection.qhc"));
+    help.setReadOnly(false);
+    help.setUsesFilterEngine(true);
+    QVERIFY(help.setupData());
+    QVERIFY(help.registerDocumentation(qchFile));
+
+    const std::shared_ptr<QHelpContentItem> root = help.requestContent({}).result();
+    QVERIFY(root);
+    QCOMPARE(childrenToString(root.get()), expectedTree);
 }
 
 QTEST_MAIN(tst_QHelpEngineCore)

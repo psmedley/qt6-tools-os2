@@ -32,6 +32,24 @@ struct EnumValueIR {
     [[nodiscard]] QJsonObject toJson() const;
 };
 
+struct SharedDetailGroup {
+    int firstIndex { -1 };
+    int count { 0 };
+    Status status { Status::Active };
+    bool isPlural { false };
+    // The page fragment the group itself is reachable at, such as
+    // "font-prop" for a named QML property group. Empty when the group
+    // has no anchor of its own (an anonymous shared comment) or when
+    // the fragment is already owned by another destination on the page.
+    QString anchorId;
+    QString deprecatedSince;
+    QString typeNoun;
+    QString deprecatedSinceQualified;
+    QList<ContentBlock> body;
+    QList<ContentBlock> alsoList;
+    [[nodiscard]] QJsonObject toJson() const;
+};
+
 struct MemberIR {
     QString name;
     QString fullName;
@@ -42,6 +60,10 @@ struct MemberIR {
     NodeType nodeType { NodeType::NoType };
     Access access { Access::Public };
     Status status { Status::Active };
+
+    QString deprecatedSince;
+    QString typeNoun;
+    QString deprecatedSinceQualified;
 
     QList<ParameterIR> parameters;
     int overloadNumber { 0 };
@@ -74,6 +96,10 @@ struct MemberIR {
     QList<ContentBlock> body;
     QList<ContentBlock> alsoList;
 
+    // Index of the section's shared detail group this member belongs to,
+    // or -1 when the member carries its own body and see-also content.
+    int sharedGroup { -1 };
+
     [[nodiscard]] QJsonObject toJson() const;
 };
 
@@ -92,6 +118,9 @@ struct SectionIR {
     QList<MemberIR> members;
     QList<MemberIR> reimplementedMembers;
     QList<InheritedMembersIR> inheritedMembers;
+    // Shared detail groups whose members appear in \c members; each group
+    // carries the documentation its children share, stored once.
+    QList<SharedDetailGroup> sharedGroups;
     [[nodiscard]] QJsonObject toJson() const;
 };
 

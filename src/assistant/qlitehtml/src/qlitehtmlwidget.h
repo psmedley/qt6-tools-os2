@@ -12,6 +12,8 @@ QT_FORWARD_DECLARE_CLASS(QPrinter)
 
 #include <functional>
 
+QT_BEGIN_NAMESPACE
+
 class QLiteHtmlWidgetPrivate;
 
 class QLITEHTML_EXPORT QLiteHtmlWidget : public QAbstractScrollArea
@@ -66,6 +68,7 @@ protected:
     void leaveEvent(QEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    bool viewportEvent(QEvent *event) override;
 
 private:
     void updateHightlightedLink();
@@ -81,3 +84,5 @@ private:
 
     QLiteHtmlWidgetPrivate *d;
 };
+
+QT_END_NAMESPACE

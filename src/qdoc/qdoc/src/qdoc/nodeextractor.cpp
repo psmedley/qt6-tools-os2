@@ -17,6 +17,7 @@
 #include "hrefresolver.h"
 #include "inclusionfilter.h"
 #include "namespacenode.h"
+#include "nodedescription.h"
 #include "ir/contentbuilder.h"
 #include "ir/signaturespan.h"
 #include "pagenode.h"
@@ -37,9 +38,12 @@
 
 #include "location.h"
 
+#include <QHash>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <deque>
+#include <optional>
 
 QT_BEGIN_NAMESPACE
 
@@ -71,6 +75,42 @@ static QString resolveHref(const HrefResolver *resolver, const Node *target, con
 }
 
 namespace {
+
+struct DeprecationData
+{
+    QString deprecatedSince;
+    QString typeNoun;
+    QString deprecatedSinceQualified;
+};
+
+/*!
+    \internal
+
+    Returns the deprecation sentence data for \a node if the node is
+    deprecated or active with a nonempty deprecation version. Otherwise,
+    returns \c{std::nullopt}.
+
+    The result contains the type noun and the plain deprecation version.
+    For a QML node with a logical module name, \c{deprecatedSinceQualified}
+    prefixes the nonempty version with the module name. For other nodes,
+    it contains the plain version. Deprecated sentences use this qualified
+    version; scheduled sentences use the plain \c{deprecatedSince} version.
+
+    A deprecated node without a version still returns sentence data with
+    a type noun and two empty version strings.
+*/
+std::optional<DeprecationData> extractDeprecationData(const Node *node)
+{
+    const auto status = node->status();
+    const auto &version = node->deprecatedSince();
+    if (status != Status::Deprecated && (status != Status::Active || version.isEmpty()))
+        return std::nullopt;
+
+    DeprecationData data{version, NodeText::nodeTypeDescription(node), version};
+    if (!version.isEmpty() && node->isQmlNode() && !node->logicalModuleName().isEmpty())
+        data.deprecatedSinceQualified = node->logicalModuleName() + ' '_L1 + version;
+    return data;
+}
 
 // Locate a documented \concept node by name. Walks the QDocDatabase search
 // order so cross-module references resolve through dependency index trees.
@@ -204,6 +244,25 @@ void appendRequiresSpansWithLinks(QList<IR::SignatureSpan> &out,
 namespace NodeExtractor {
 
 /*!
+  \internal
+  \typealias NodeExtractor::SemanticOrigins
+
+  Page-local, never serialized: for each emitted detail section, one entry
+  per emitted member in the same order, pointing at the node on which that
+  member's detail documentation was authored. For a regular member the
+  origin is the member itself; for a member of a SharedCommentNode group it
+  is the SharedCommentNode, because the copied body and see-also text was
+  authored in that comment. A member without an anchorId maps to nullptr,
+  which the link resolver treats as "resolve in page context".
+
+  The list is paired with the extracted detail-section and member order
+  rather than keyed by anchorId: emitted anchors are not unique, so two
+  members (such as a QML type's regular and attached signal of the same
+  name) can share one anchorId. The pairing travels beside the IR values,
+  not inside them.
+*/
+
+/*!
     \internal
     Extract page-level metadata from a PageNode into a value-type struct.
 
@@ -221,8 +280,14 @@ namespace NodeExtractor {
     The caller (TemplateGenerator) invokes this before passing the
     result to IR::Builder, ensuring Builder never includes PageNode
     or other Node subclass headers.
+
+    \a origins, when non-null, is populated alongside detail extraction
+    with a page-local origin paired with each emitted detail member, in
+    section and member order, for the template post-processing that
+    resolves links in the authored member context.
 */
-IR::PageMetadata extractPageMetadata(const PageNode *pn, const HrefResolver *hrefResolver)
+IR::PageMetadata extractPageMetadata(const PageNode *pn, const HrefResolver *hrefResolver,
+                                     SemanticOrigins *origins)
 {
     Q_ASSERT_X(pn, "NodeExtractor::extractPageMetadata",
                "PageNode pointer must be non-null");
@@ -259,6 +324,10 @@ IR::PageMetadata extractPageMetadata(const PageNode *pn, const HrefResolver *hre
     }
     pm.since = pn->since();
     pm.deprecatedSince = pn->deprecatedSince();
+    if (const auto deprecation = extractDeprecationData(pn)) {
+        pm.typeNoun = deprecation->typeNoun;
+        pm.deprecatedSinceQualified = deprecation->deprecatedSinceQualified;
+    }
     pm.brief = pn->doc().briefText().toString();
 
     const Text &bodyText = pn->doc().body();
@@ -293,7 +362,7 @@ IR::PageMetadata extractPageMetadata(const PageNode *pn, const HrefResolver *hre
     if (pn->isAggregate()) {
         const auto *aggregate = static_cast<const Aggregate *>(pn);
         pm.summarySections = extractSummarySections(aggregate, hrefResolver);
-        pm.detailSections = extractDetailSections(aggregate, hrefResolver);
+        pm.detailSections = extractDetailSections(aggregate, hrefResolver, origins);
     }
 
     if (pn->isQmlType()) {
@@ -323,6 +392,12 @@ IR::PageMetadata extractPageMetadata(const PageNode *pn, const HrefResolver *hre
     Populates import statement, inheritance chain, inherited-by list,
     native C++ type link, and singleton/value-type flags. InclusionFilter
     is applied to match the legacy generator's visibility filtering.
+
+    hasObsoleteMembers reports whether any section holds deprecated
+    members, the same check the legacy QML generator applies before
+    generating its obsolete sub-page. The check walks the section
+    distribution rather than only direct children so members inherited
+    from an abstract base type count as well.
 */
 IR::QmlTypeData extractQmlTypeData(const QmlTypeNode *qcn, const HrefResolver *hrefResolver)
 {
@@ -391,6 +466,11 @@ IR::QmlTypeData extractQmlTypeData(const QmlTypeNode *qcn, const HrefResolver *h
         if (InclusionFilter::isIncluded(policy, context))
             data.nativeType = IR::QmlTypeData::NativeTypeInfo{cn->name(), resolveHref(hrefResolver, cn, qcn)};
     }
+
+    SectionPtrVector obsoleteSummary;
+    SectionPtrVector obsoleteDetail;
+    Sections sections(qcn);
+    data.hasObsoleteMembers = sections.hasObsoleteMembers(&obsoleteSummary, &obsoleteDetail);
 
     return data;
 }
@@ -826,9 +906,26 @@ QList<IR::SectionIR> extractSummarySections(const Aggregate *aggregate, const Hr
     Iterates Sections::detailsSections() and extracts full member
     documentation including body content, anchor IDs, and metadata.
     SharedCommentNode groups share a single documentation body across
-    their children, with each child getting its own anchorId and synopsis.
+    their children; the body and see-also list are stored once on the
+    section's shared detail group, which references its members
+    positionally and carries the group's own anchor when it has one
+    (named QML property groups do), while each child keeps its own
+    anchorId, synopsis, and per-member fields with an empty body and
+    see-also list. Because one page fragment may own only one
+    destination, a group anchor that collides with a member anchor or
+    with an earlier group's anchor on the same page is dropped.
+
+    \a origins, when non-null, receives one entry per emitted detail
+    member, paired with the member order of each emitted section: the
+    node the member's detail documentation was authored on — the member
+    itself, or the SharedCommentNode for copied shared text. A member
+    without an anchorId maps to nullptr; its content resolves in page
+    context. Emitted anchors are not unique (a QML type's regular and
+    attached signal of the same name share one), so the pairing is
+    positional rather than keyed by anchorId.
 */
-QList<IR::SectionIR> extractDetailSections(const Aggregate *aggregate, const HrefResolver *hrefResolver)
+QList<IR::SectionIR> extractDetailSections(const Aggregate *aggregate, const HrefResolver *hrefResolver,
+                                           SemanticOrigins *origins)
 {
     Sections sections(aggregate);
     const auto &sv = sections.detailsSections();
@@ -844,41 +941,102 @@ QList<IR::SectionIR> extractDetailSections(const Aggregate *aggregate, const Hre
         irSection.singular = section.singular();
         irSection.plural = section.plural();
 
+        // Paired with irSection.members: the node each member's detail
+        // documentation was authored on (nullptr without an anchor).
+        QList<const Node *> sectionOrigins;
+
         for (const auto *member : section.members()) {
             if (member->isSharedCommentNode()) {
                 const auto *scn = static_cast<const SharedCommentNode *>(member);
 
-                QList<IR::ContentBlock> sharedBody;
+                // The body and see-also list are authored on the shared
+                // comment, not on any one child, so they are stored once
+                // on the group, which the templates render after the
+                // group's last member.
+                IR::SharedDetailGroup group;
+                group.firstIndex = static_cast<int>(irSection.members.size());
+                group.count = static_cast<int>(scn->collective().size());
+                group.status = scn->status();
+                group.isPlural = !scn->isPropertyGroup() && group.count > 1;
+                // A named QML property group is itself a link target, so
+                // the group carries its own anchor (such as "font-prop")
+                // beside its children's. Anonymous shared comments have
+                // none; anchorForNode returns an empty string for them.
+                group.anchorId = hrefResolver->anchorForNode(scn);
+                if (const auto deprecation = extractDeprecationData(scn)) {
+                    group.deprecatedSince = deprecation->deprecatedSince;
+                    group.deprecatedSinceQualified = deprecation->deprecatedSinceQualified;
+                    const Node *described = group.isPlural ? scn->collective().first() : scn;
+                    const auto number = group.isPlural ? NodeText::GrammaticalNumber::Plural
+                                                       : NodeText::GrammaticalNumber::Singular;
+                    group.typeNoun = NodeText::nodeTypeDescription(described, number);
+                }
+
                 const Text &bodyText = scn->doc().body();
                 if (const Atom *firstAtom = bodyText.firstAtom()) {
                     IR::ContentBuilder contentBuilder(IR::BriefHandling::Include, 0,
                                                       diagnosticHandlerFor(scn));
-                    sharedBody = contentBuilder.build(firstAtom);
+                    group.body = contentBuilder.build(firstAtom);
                 }
 
-                QList<IR::ContentBlock> sharedAlso;
                 const QList<Text> &alsoTexts = scn->doc().alsoList();
                 for (const Text &alsoText : alsoTexts) {
                     if (const Atom *firstAtom = alsoText.firstAtom()) {
                         IR::ContentBuilder contentBuilder(IR::BriefHandling::Include, 0,
                                                           diagnosticHandlerFor(scn));
-                        sharedAlso.append(contentBuilder.build(firstAtom));
+                        group.alsoList.append(contentBuilder.build(firstAtom));
                     }
                 }
 
                 for (const auto *child : scn->collective()) {
                     IR::MemberIR irMember = extractMemberIR(child, hrefResolver, aggregate, MemberExtractionLevel::Detail);
-                    irMember.body = sharedBody;
-                    irMember.alsoList = sharedAlso;
+                    // The child shares the group's comment; its body and
+                    // see-also list belong to the group, which renders
+                    // them once, so the member carries only the group's
+                    // index.
+                    irMember.body.clear();
+                    irMember.alsoList.clear();
+                    irMember.sharedGroup = static_cast<int>(irSection.sharedGroups.size());
+                    // The shared text was authored in the shared comment,
+                    // not on the child; resolve it in that context.
+                    sectionOrigins.append(irMember.anchorId.isEmpty() ? nullptr : scn);
                     irSection.members.append(irMember);
                 }
+                irSection.sharedGroups.append(group);
             } else {
-                irSection.members.append(extractMemberIR(member, hrefResolver, aggregate, MemberExtractionLevel::Detail));
+                IR::MemberIR irMember = extractMemberIR(member, hrefResolver, aggregate, MemberExtractionLevel::Detail);
+                sectionOrigins.append(irMember.anchorId.isEmpty() ? nullptr : member);
+                irSection.members.append(irMember);
             }
         }
 
+        if (origins)
+            origins->append(std::move(sectionOrigins));
         result.append(irSection);
     }
+
+    // A named QML property group emits its own anchor (such as
+    // "font-prop") beside its children's, but one page fragment may
+    // own only one destination. An ordinary member documented on the
+    // page keeps the anchor it already owns, and a group rendered
+    // earlier keeps it over a later group with the same anchor, so a
+    // colliding group anchor is dropped rather than duplicated.
+    QSet<QString> ownedAnchors;
+    for (const auto &section : result)
+        for (const auto &member : section.members)
+            if (!member.anchorId.isEmpty())
+                ownedAnchors.insert(member.anchorId);
+
+    for (auto &section : result)
+        for (auto &group : section.sharedGroups) {
+            if (group.anchorId.isEmpty())
+                continue;
+            if (ownedAnchors.contains(group.anchorId))
+                group.anchorId.clear();
+            else
+                ownedAnchors.insert(group.anchorId);
+        }
+
     return result;
 }
 
@@ -891,6 +1049,39 @@ static QString threadSafenessString(Node::ThreadSafeness ts)
         return "thread-safe"_L1;
     default:
         return {};
+    }
+}
+
+/*!
+    \internal
+    Replace the text of each constant in the value tables of \a blocks with
+    the value qualified to the enum's declaration scope, so that the
+    template generators display the same constant names as the HTML, WebXML,
+    and DocBook generators. Value tables of non-enum nodes, such as
+    enumeration properties, keep their authored spelling.
+*/
+static void qualifyEnumValueTerms(const EnumNode *en, QList<IR::ContentBlock> &blocks)
+{
+    for (auto &block : blocks) {
+        if (block.type == IR::BlockType::DefinitionList
+                && block.attributes.value(QLatin1String("listType"))
+                       == QLatin1String(ATOM_LIST_VALUE)) {
+            for (auto &entry : block.children) {
+                if (entry.type != IR::BlockType::DefinitionTerm || entry.inlineContent.isEmpty())
+                    continue;
+                QString raw;
+                for (const IR::InlineContent &content : entry.inlineContent)
+                    raw += content.plainText();
+                const QString qualified = en->qualifiedValueName(raw);
+                if (qualified != raw) {
+                    IR::InlineContent text;
+                    text.type = IR::InlineType::Text;
+                    text.text = qualified;
+                    entry.inlineContent = { text };
+                }
+            }
+        }
+        qualifyEnumValueTerms(en, block.children);
     }
 }
 
@@ -921,6 +1112,11 @@ IR::MemberIR extractMemberIR(const Node *node, const HrefResolver *hrefResolver,
     member.nodeType = node->nodeType();
     member.access = node->access();
     member.status = node->status();
+    if (const auto deprecation = extractDeprecationData(node)) {
+        member.deprecatedSince = deprecation->deprecatedSince;
+        member.typeNoun = deprecation->typeNoun;
+        member.deprecatedSinceQualified = deprecation->deprecatedSinceQualified;
+    }
 
     if (node->isFunction()) {
         const auto *fn = static_cast<const FunctionNode *>(node);
@@ -945,8 +1141,8 @@ IR::MemberIR extractMemberIR(const Node *node, const HrefResolver *hrefResolver,
     } else if (node->isEnumType()) {
         const auto *en = static_cast<const EnumNode *>(node);
         member.signature = en->isScoped()
-            ? QStringLiteral("enum class %1").arg(en->name())
-            : QStringLiteral("enum %1").arg(en->name());
+            ? "enum class %1"_L1.arg(en->name())
+            : "enum %1"_L1.arg(en->name());
 
         for (const auto &item : en->items()) {
             IR::EnumValueIR ev;
@@ -1002,6 +1198,8 @@ IR::MemberIR extractMemberIR(const Node *node, const HrefResolver *hrefResolver,
             IR::ContentBuilder contentBuilder(IR::BriefHandling::Include, 0,
                                               diagnosticHandlerFor(node));
             member.body = contentBuilder.build(firstAtom);
+            if (node->isEnumType())
+                qualifyEnumValueTerms(static_cast<const EnumNode *>(node), member.body);
         }
 
         const QList<Text> &alsoTexts = node->doc().alsoList();
@@ -1116,7 +1314,7 @@ static QList<IR::SignatureSpan> buildTemplateDeclSpans(const RelaxedTemplateDecl
 
     IR::SignatureSpan open;
     open.role = IR::SpanRole::Text;
-    open.text = "<"_L1;
+    open.text = " <"_L1;
     declSpan.children.append(open);
 
     bool first = true;
@@ -1532,8 +1730,18 @@ static QList<IR::SignatureSpan> buildCppSynopsisSpans(const Node *node,
     return spans;
 }
 
+/*!
+    \internal
+    Build the signature spans for a QML member.
+
+    \a relative is the rendered documentation owner: the QML type whose
+    page the signature appears on. Inherited members resolve their name
+    link against that owner rather than the declaring type, because an
+    internal base type generates no page of its own.
+*/
 static QList<IR::SignatureSpan> buildQmlItemSpans(const Node *node,
-                                                   const HrefResolver *hrefResolver)
+                                                   const HrefResolver *hrefResolver,
+                                                   const Node *relative)
 {
     QList<IR::SignatureSpan> spans;
 
@@ -1559,7 +1767,7 @@ static QList<IR::SignatureSpan> buildQmlItemSpans(const Node *node,
     IR::SignatureSpan nameSpan;
     nameSpan.role = IR::SpanRole::Name;
     nameSpan.text = node->name();
-    nameSpan.href = resolveHref(hrefResolver, node, node->parent());
+    nameSpan.href = resolveHref(hrefResolver, node, relative);
 
     if (node->isQmlProperty()) {
         const auto *pn = static_cast<const QmlPropertyNode *>(node);
@@ -1635,7 +1843,7 @@ QList<IR::SignatureSpan> buildSignatureSpans(const Node *node,
                                              Section::Style style)
 {
     if (node->isQmlNode() && !node->isEnumType())
-        return buildQmlItemSpans(node, hrefResolver);
+        return buildQmlItemSpans(node, hrefResolver, relative);
     return buildCppSynopsisSpans(node, hrefResolver, relative, style);
 }
 
@@ -1664,7 +1872,7 @@ static IR::AllMembersIR extractQmlAllMembersIR(const QmlTypeNode *qcn, const Hre
 
     std::function<IR::AllMemberEntry(Node *)> buildEntry = [&](Node *node) -> IR::AllMemberEntry {
         IR::AllMemberEntry entry;
-        entry.signatureSpans = buildQmlItemSpans(node, hrefResolver);
+        entry.signatureSpans = buildQmlItemSpans(node, hrefResolver, qcn);
         entry.signature = plainTextFromSpans(entry.signatureSpans);
         entry.href = resolveHref(hrefResolver, node, qcn);
 

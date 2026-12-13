@@ -29,7 +29,9 @@
 #include "tree.h"
 #include "utilities.h"
 
+#include <optional>
 #include <utility>
+#include <variant>
 
 #include <QtCore/qdir.h>
 #include <QtCore/qdiriterator.h>
@@ -45,7 +47,46 @@ Q_LOGGING_CATEGORY(lcQDocTemplateGenerator, "qt.qdoc.templategenerator")
 using namespace Qt::Literals;
 
 static void processDocumentBlocks(IR::ListExpander *expander, LinkResolver *resolver,
-                                  IR::Document &ir, const Node *relative);
+                                  IR::Document &ir, const Node *page,
+                                  const NodeExtractor::SemanticOrigins *origins = nullptr);
+
+struct LoadedTemplate
+{
+    QString path;
+    QString content;
+};
+
+static std::optional<LoadedTemplate> loadTemplate(const QString &templateDir, const QString &name)
+{
+    auto read = [](QString path) -> std::optional<LoadedTemplate> {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return std::nullopt;
+        return LoadedTemplate{ std::move(path), QString::fromUtf8(file.readAll()) };
+    };
+
+    if (!templateDir.isEmpty()) {
+        auto loaded = read(templateDir + '/'_L1 + name);
+        if (loaded)
+            return loaded;
+    }
+
+    return read(":/qdoc/templates/"_L1 + name);
+}
+
+static void writeOrDiscardRenderResult(FileDocumentWriter *writer,
+                                       const InjaBridge::RenderContext &context,
+                                       const InjaBridge::RenderResult &result,
+                                       const TemplateGenerator::RenderFailureHandler &reportFailure)
+{
+    if (const auto *failure = std::get_if<InjaBridge::RenderFailure>(&result)) {
+        reportFailure(InjaBridge::renderErrorText(context, failure->message));
+        if (writer)
+            writer->discardDocument();
+    } else if (writer && writer->isOpen()) {
+        writer->write(std::get<QString>(result));
+    }
+}
 
 /*!
     \class TemplateGenerator
@@ -72,11 +113,17 @@ static void processDocumentBlocks(IR::ListExpander *expander, LinkResolver *reso
         IR::Builder
 */
 
+/*!
+    Constructs a producer for \a format using \a fileResolver and \a qdb.
+    The required \a reportFailure callback reports a render diagnostic and
+    records that the QDoc run must exit non-zero.
+*/
 TemplateGenerator::TemplateGenerator(FileResolver &fileResolver, QDocDatabase &qdb,
-                                     const QString &format)
+                                     const QString &format, RenderFailureHandler reportFailure)
     : m_fileResolver(fileResolver)
     , m_qdb(qdb)
     , m_format(format.isEmpty() ? u"template"_s : format)
+    , m_reportFailure(std::move(reportFailure))
 {
     OutputProducerRegistry::instance().registerProducer(this);
 }
@@ -239,14 +286,29 @@ QString TemplateGenerator::format() const
 
 void TemplateGenerator::beginDocument(const QString &outputFileName)
 {
+    m_documentNames.append(outputFileName);
     if (m_writer)
         m_writer->beginDocument(outputFileName);
 }
 
 void TemplateGenerator::endDocument()
 {
+    m_documentNames.removeLast();
     if (m_writer)
         m_writer->endDocument();
+}
+
+/*!
+    \internal
+
+    Returns the output page name recorded by the most recent beginDocument()
+    that has not yet ended, or QString() outside a document. Unlike the
+    writer's current file name, it survives the writer failing to open
+    the file, so a render error still names the attempted page.
+*/
+QString TemplateGenerator::currentDocumentName() const
+{
+    return m_documentNames.isEmpty() ? QString() : m_documentNames.constLast();
 }
 
 QString TemplateGenerator::fileName(const Node *node) const
@@ -320,7 +382,11 @@ void TemplateGenerator::generateCppReferencePage(Aggregate *aggregate, CodeMarke
 {
     Q_UNUSED(marker);
 
-    IR::PageMetadata pm = NodeExtractor::extractPageMetadata(aggregate, m_hrefResolver.get());
+    // Page-local, never serialized: the origin paired with each emitted
+    // detail member, for link resolution in the authored member context.
+    NodeExtractor::SemanticOrigins origins;
+    IR::PageMetadata pm = NodeExtractor::extractPageMetadata(aggregate, m_hrefResolver.get(),
+                                                             &origins);
     auto allMembers = NodeExtractor::extractAllMembersIR(aggregate, m_hrefResolver.get());
 
     IR::Builder builder;
@@ -333,7 +399,7 @@ void TemplateGenerator::generateCppReferencePage(Aggregate *aggregate, CodeMarke
         ir.cppReferenceInfo->obsoleteMembersUrl =
             fileBase(aggregate) + "-obsolete."_L1 + m_fileExtension;
 
-    processDocumentBlocks(m_listExpander.get(), m_linkResolver.get(), ir, aggregate);
+    processDocumentBlocks(m_listExpander.get(), m_linkResolver.get(), ir, aggregate, &origins);
 
     resolveImagePaths(ir);
     renderDocument(ir, "cppref"_L1);
@@ -349,7 +415,11 @@ void TemplateGenerator::generateQmlTypePage(QmlTypeNode *qcn, CodeMarker *marker
 {
     Q_UNUSED(marker);
 
-    IR::PageMetadata pm = NodeExtractor::extractPageMetadata(qcn, m_hrefResolver.get());
+    // Page-local, never serialized: the origin paired with each emitted
+    // detail member, for link resolution in the authored member context.
+    NodeExtractor::SemanticOrigins origins;
+    IR::PageMetadata pm = NodeExtractor::extractPageMetadata(qcn, m_hrefResolver.get(),
+                                                             &origins);
     auto allMembers = NodeExtractor::extractAllMembersIR(qcn, m_hrefResolver.get());
 
     IR::Builder builder;
@@ -358,13 +428,20 @@ void TemplateGenerator::generateQmlTypePage(QmlTypeNode *qcn, CodeMarker *marker
     if (allMembers)
         ir.membersPageUrl = fileBase(qcn) + "-members."_L1 + m_fileExtension;
 
-    processDocumentBlocks(m_listExpander.get(), m_linkResolver.get(), ir, qcn);
+    if (ir.qmlTypeInfo && ir.qmlTypeInfo->hasObsoleteMembers)
+        ir.qmlTypeInfo->obsoleteMembersUrl =
+            fileBase(qcn) + "-obsolete."_L1 + m_fileExtension;
+
+    processDocumentBlocks(m_listExpander.get(), m_linkResolver.get(), ir, qcn, &origins);
 
     resolveImagePaths(ir);
     renderDocument(ir, "qmltype"_L1);
 
     if (allMembers)
         generateMemberListingPage(qcn, *allMembers);
+
+    if (ir.qmlTypeInfo && ir.qmlTypeInfo->hasObsoleteMembers)
+        generateObsoleteMembersPage(qcn);
 }
 
 void TemplateGenerator::generateProxyPage(Aggregate *aggregate, CodeMarker *marker)
@@ -400,27 +477,9 @@ QString TemplateGenerator::fileExtension() const
 void TemplateGenerator::renderDocument(const IR::Document &ir, const QString &templateBaseName)
 {
     const QString templateFileName = templateBaseName + '.'_L1 + m_fileExtension;
-    QString templateContent;
+    const auto loaded = loadTemplate(m_templateDir, templateFileName);
 
-    if (!m_templateDir.isEmpty()) {
-        QString templatePath = m_templateDir + '/'_L1 + templateFileName;
-        QFile templateFile(templatePath);
-
-        if (templateFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            templateContent = QString::fromUtf8(templateFile.readAll());
-            templateFile.close();
-        }
-    }
-
-    if (templateContent.isEmpty()) {
-        QFile resourceFile(":/qdoc/templates/"_L1 + templateFileName);
-        if (resourceFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            templateContent = QString::fromUtf8(resourceFile.readAll());
-            resourceFile.close();
-        }
-    }
-
-    if (templateContent.isEmpty())
+    if (!loaded)
         qFatal("TemplateGenerator[%s]: No template file found for extension '%s'. "
                "Ensure '%s.%s' exists in the configured template directory or in resources.",
                qPrintable(m_format), qPrintable(m_fileExtension),
@@ -430,11 +489,11 @@ void TemplateGenerator::renderDocument(const IR::Document &ir, const QString &te
     json["stylesheetEnabled"_L1] = m_emitStylesheet;
     json["stylesheetName"_L1] = m_stylesheetName;
 
-    auto includeCallback = [this](const QString &name) { return resolveInclude(name); };
-    QString rendered = InjaBridge::render(templateContent, json, includeCallback, m_format);
+    const InjaBridge::RenderContext context{ m_format, currentDocumentName(), loaded->path };
 
-    if (m_writer && m_writer->isOpen())
-        m_writer->write(rendered);
+    auto includeCallback = [this](const QString &name) { return resolveInclude(name); };
+    const auto result = InjaBridge::render(loaded->content, json, includeCallback, context);
+    writeOrDiscardRenderResult(m_writer.get(), context, result, m_reportFailure);
 }
 
 /*!
@@ -448,27 +507,9 @@ void TemplateGenerator::renderDocument(const IR::Document &ir, const QString &te
 void TemplateGenerator::renderJson(const QJsonObject &json, const QString &templateBaseName)
 {
     const QString templateFileName = templateBaseName + '.'_L1 + m_fileExtension;
-    QString templateContent;
+    const auto loaded = loadTemplate(m_templateDir, templateFileName);
 
-    if (!m_templateDir.isEmpty()) {
-        QString templatePath = m_templateDir + '/'_L1 + templateFileName;
-        QFile templateFile(templatePath);
-
-        if (templateFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            templateContent = QString::fromUtf8(templateFile.readAll());
-            templateFile.close();
-        }
-    }
-
-    if (templateContent.isEmpty()) {
-        QFile resourceFile(":/qdoc/templates/"_L1 + templateFileName);
-        if (resourceFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            templateContent = QString::fromUtf8(resourceFile.readAll());
-            resourceFile.close();
-        }
-    }
-
-    if (templateContent.isEmpty())
+    if (!loaded)
         qFatal("TemplateGenerator[%s]: No template file found for '%s'. "
                "Ensure '%s.%s' exists in the configured template directory or in resources.",
                qPrintable(m_format), qPrintable(templateBaseName),
@@ -480,11 +521,11 @@ void TemplateGenerator::renderJson(const QJsonObject &json, const QString &templ
     if (!enrichedJson.contains("hasNavigation"_L1))
         enrichedJson["hasNavigation"_L1] = false;
 
-    auto includeCallback = [this](const QString &name) { return resolveInclude(name); };
-    QString rendered = InjaBridge::render(templateContent, enrichedJson, includeCallback, m_format);
+    const InjaBridge::RenderContext context{ m_format, currentDocumentName(), loaded->path };
 
-    if (m_writer && m_writer->isOpen())
-        m_writer->write(rendered);
+    auto includeCallback = [this](const QString &name) { return resolveInclude(name); };
+    const auto result = InjaBridge::render(loaded->content, enrichedJson, includeCallback, context);
+    writeOrDiscardRenderResult(m_writer.get(), context, result, m_reportFailure);
 }
 
 /*!
@@ -583,52 +624,90 @@ void TemplateGenerator::generateObsoleteMembersPage(const Aggregate *aggregate)
     Inja's include mechanism to work with Qt resources, where
     \c{std::ifstream} can't open \c{:/} paths.
 
-    Returns the file content as a QString, or an empty QString if the file
-    isn't found in either location.
+    Returns the file content, including an empty file, or no value if the
+    include isn't found in either location.
 */
-QString TemplateGenerator::resolveInclude(const QString &name) const
+std::optional<QString> TemplateGenerator::resolveInclude(const QString &name) const
 {
-    if (!m_templateDir.isEmpty()) {
-        QFile file(m_templateDir + '/'_L1 + name);
-        if (file.open(QIODevice::ReadOnly | QIODevice::Text))
-            return QString::fromUtf8(file.readAll());
-    }
-
-    QFile resourceFile(":/qdoc/templates/"_L1 + name);
-    if (resourceFile.open(QIODevice::ReadOnly | QIODevice::Text))
-        return QString::fromUtf8(resourceFile.readAll());
-
-    return {};
+    const auto loaded = loadTemplate(m_templateDir, name);
+    if (!loaded)
+        return std::nullopt;
+    return loaded->content;
 }
 
+/*!
+  \internal
+
+  Expansion runs first: the expander materializes catalog subtrees
+  from ListPlaceholder blocks, with entry hrefs already resolved
+  through HrefResolver at extraction time. The link resolver then
+  walks the fully-populated tree on its single pass, picking up
+  any inline links inside brief content the expander emitted.
+  Each pass guards itself, so callers don't need to know which
+  collaborators are present — and so every block-bearing field
+  gets both passes consistently rather than drifting whenever a
+  new field is added.
+
+  The resolver receives two roles: \a page, the output page node,
+  stays the URL and catalog context (hrefs must remain relative to
+  the rendered page); \a semantic is the node whose documentation
+  the content was authored in. Page-level fields keep \a page for
+  both, while detail member content resolves against the member
+  that carries it.
+*/
 static void processDocumentBlocks(IR::ListExpander *expander, LinkResolver *resolver,
-                                  IR::Document &ir, const Node *relative)
+                                  IR::Document &ir, const Node *page,
+                                  const NodeExtractor::SemanticOrigins *origins)
 {
-    // Expansion runs first: the expander materializes catalog subtrees
-    // from ListPlaceholder blocks, with entry hrefs already resolved
-    // through HrefResolver at extraction time. The link resolver then
-    // walks the fully-populated tree on its single pass, picking up
-    // any inline links inside brief content the expander emitted.
-    // Each pass guards itself, so callers don't need to know which
-    // collaborators are present — and so every block-bearing field
-    // gets both passes consistently rather than drifting whenever a
-    // new field is added.
-    auto process = [&](QList<IR::ContentBlock> &blocks) {
+    auto process = [&](QList<IR::ContentBlock> &blocks, const Node *semantic) {
         if (blocks.isEmpty())
             return;
         if (expander)
-            expander->expand(blocks, relative);
+            expander->expand(blocks, page);
         if (resolver)
-            resolver->resolve(blocks, relative);
+            resolver->resolve(blocks, { semantic, page });
     };
 
-    process(ir.body);
+    process(ir.body, page);
     if (ir.cppReferenceInfo)
-        process(ir.cppReferenceInfo->threadSafetyAdmonition);
-    for (auto &section : ir.detailSections) {
-        for (auto &member : section.members) {
-            process(member.body);
-            process(member.alsoList);
+        process(ir.cppReferenceInfo->threadSafetyAdmonition, page);
+    // The origins list, when present, is paired with the detail sections
+    // and members built alongside it; the IR keeps that order.
+    Q_ASSERT(!origins || origins->size() == ir.detailSections.size());
+    for (int s = 0; s < ir.detailSections.size(); ++s) {
+        auto &section = ir.detailSections[s];
+        Q_ASSERT(!origins || origins->at(s).size() == section.members.size());
+        for (int m = 0; m < section.members.size(); ++m) {
+            auto &member = section.members[m];
+            // A detail member's body and see-also content is authored on a
+            // node other than the output page: the member itself, or the
+            // SharedCommentNode for copied shared text. The paired origin
+            // keeps that authorship context; a member with a nullptr
+            // origin (no anchor) falls back to the output page in
+            // LinkResolver::resolve().
+            const Node *semantic = page;
+            if (origins
+                    && s < origins->size()
+                    && m < origins->at(s).size())
+                semantic = origins->at(s).at(m);
+            process(member.body, semantic);
+            process(member.alsoList, semantic);
+        }
+        // A shared detail group's body and see-also content is authored on
+        // the group's SharedCommentNode, not on the output page. The group
+        // references its members positionally, and every member of the
+        // group carries the same origin, so the first member's origin
+        // (nullptr, falling back to the output page, when its anchor is
+        // empty) is the group's authorship context.
+        for (auto &group : section.sharedGroups) {
+            const Node *semantic = page;
+            if (origins
+                    && s < origins->size()
+                    && group.firstIndex >= 0
+                    && group.firstIndex < origins->at(s).size())
+                semantic = origins->at(s).at(group.firstIndex);
+            process(group.body, semantic);
+            process(group.alsoList, semantic);
         }
     }
 }
@@ -640,25 +719,36 @@ static void processDocumentBlocks(IR::ListExpander *expander, LinkResolver *reso
 
     This handles caching and adapts the TemplateGenerator's OutputContext-based
     prefix/suffix lookup to the shared interface.
+
+    Like the legacy generators, the output name of a deprecated
+    non-aggregate node (a member or a page) carries an "-obsolete"
+    suffix, so links computed through HrefResolver resolve to the file
+    this generator writes. Aggregates keep their own page name.
 */
 QString TemplateGenerator::fileBase(const Node *node) const
 {
+    const bool obsoleteFileBase = !node->isAggregate() && node->isDeprecated();
+
     if (!node->isPageNode() && !node->isCollectionNode())
         node = node->parent();
 
-    if (node->hasFileNameBase())
-        return node->fileNameBase();
+    QString result;
+    if (node->hasFileNameBase()) {
+        result = node->fileNameBase();
+    } else {
+        result = Utilities::computeFileBase(
+                node, m_context->project,
+                [this](const Node *n) -> QString {
+                    if (n->isCollectionNode())
+                        return {};
+                    return m_context->outputPrefix(n->genus());
+                },
+                [this](const Node *n) { return m_context->outputSuffix(n->genus()); });
+        const_cast<Node *>(node)->setFileNameBase(result);
+    }
 
-    QString result = Utilities::computeFileBase(
-        node, m_context->project,
-        [this](const Node *n) -> QString {
-            if (n->isCollectionNode())
-                return {};
-            return m_context->outputPrefix(n->genus());
-        },
-        [this](const Node *n) { return m_context->outputSuffix(n->genus()); });
-
-    const_cast<Node *>(node)->setFileNameBase(result);
+    if (obsoleteFileBase)
+        result += "-obsolete"_L1;
     return result;
 }
 
@@ -741,6 +831,10 @@ void TemplateGenerator::resolveImagePaths(IR::Document &ir)
             walkBlocks(member.body);
             walkBlocks(member.alsoList);
         }
+        for (auto &group : section.sharedGroups) {
+            walkBlocks(group.body);
+            walkBlocks(group.alsoList);
+        }
     }
 }
 
@@ -806,4 +900,3 @@ void TemplateGenerator::copyAssets()
 }
 
 QT_END_NAMESPACE
-

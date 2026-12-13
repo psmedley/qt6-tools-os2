@@ -457,29 +457,23 @@ void Aggregate::normalizeOverloads()
 }
 
 /*!
-  Returns a const reference to the list of child nodes of this
-  aggregate that are not function nodes. The list is sorted using
-  \l Node::nodeLessThan().
+  Returns a copy of the child nodes of this aggregate that are
+  not function nodes, in the order they appear in the child list.
+  Consumers that need a specific presentation order must sort
+  the result themselves.
 
-  \warning Only call this function after the node tree is fully
-  constructed (all parsing is done).
+  \sa childNodes()
  */
-const NodeList &Aggregate::nonfunctionList()
+NodeList Aggregate::nonFunctionChildren() const
 {
-    if (!m_nonfunctionList.isEmpty())
-        return m_nonfunctionList;
-
-    m_nonfunctionList = m_children;
-    // Erase functions
-    m_nonfunctionList.erase(
-        std::remove_if(m_nonfunctionList.begin(), m_nonfunctionList.end(),
-            [](const Node* node) {
-                return node->isFunction();
-            }),
-        m_nonfunctionList.end());
-    // Sort based on node properties
-    std::sort(m_nonfunctionList.begin(), m_nonfunctionList.end(), Node::nodeLessThan);
-    return m_nonfunctionList;
+    NodeList result = m_children;
+    result.erase(
+            std::remove_if(result.begin(), result.end(),
+                           [](const Node *node) {
+                               return node->isFunction();
+                           }),
+            result.end());
+    return result;
 }
 
 /*! \fn bool Aggregate::isAggregate() const
@@ -555,11 +549,17 @@ void Aggregate::addChild(Node *child)
   list and in its searchable data structures. But the child is
   also added to the child list and searchable data structures
   of this Aggregate.
+
+  The child's former parent is remembered as its declaration parent,
+  so that its C++ scope keeps reflecting where it was declared
+  rather than where it is documented.
  */
 void Aggregate::adoptChild(Node *child)
 {
     if (child->parent() != this) {
         m_children.append(child);
+        if (!child->declarationParent())
+            child->setDeclarationParent(child->parent());
         child->setParent(this);
         if (child->isFunction()) {
             m_functionMap[child->name()].emplace_back(static_cast<FunctionNode *>(child));

@@ -18,6 +18,8 @@
 #include <functional>
 #include <memory>
 
+QT_BEGIN_NAMESPACE
+
 class DocumentContainerPrivate;
 class DocumentContainerContextPrivate;
 
@@ -80,6 +82,8 @@ public: // outside API
     QVector<QRect> mouseReleaseEvent(const QPoint &documentPos,
                                      const QPoint &viewportPos,
                                      Qt::MouseButton button);
+    bool isAnimationAt(const QPoint &documentPos) const;
+
     QVector<QRect> mouseDoubleClickEvent(const QPoint &documentPos,
                                          const QPoint &viewportPos,
                                          Qt::MouseButton button);
@@ -120,8 +124,15 @@ public: // outside API
     using ClipboardCallback = std::function<void(bool)>;
     void setClipboardCallback(const ClipboardCallback &callback);
 
+    // called with an area in document space that needs to be redrawn,
+    // e.g. because an animated image advanced to the next frame
+    using RepaintCallback = std::function<void(QRect)>;
+    void setRepaintCallback(const RepaintCallback &callback);
+
     int withFixedElementPosition(int y, const std::function<void()> &action);
 
 private:
     std::unique_ptr<DocumentContainerPrivate> d;
 };
+
+QT_END_NAMESPACE

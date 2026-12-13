@@ -27,6 +27,7 @@ struct QmlTypeData
     QString importStatement;
     bool isSingleton { false };
     bool isValueType { false };
+    bool hasObsoleteMembers { false };
 
     struct InheritsInfo {
         QString name;
@@ -196,6 +197,8 @@ struct PageMetadata
     QString url;
     QString since;
     QString deprecatedSince;
+    QString typeNoun;
+    QString deprecatedSinceQualified;
     QString brief;
 
     QList<ContentBlock> body;

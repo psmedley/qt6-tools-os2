@@ -3,6 +3,7 @@
 
 #include "qdocdatabase.h"
 
+#include "aggregate.h"
 #include "atom.h"
 #include "collectionnode.h"
 #include "functionnode.h"
@@ -10,6 +11,7 @@
 #include "genustypes.h"
 #include "qdocindexfiles.h"
 #include "qdoclogging.h"
+#include "qmlpropertynode.h"
 #include "qmltypenode.h"
 #include "tree.h"
 #include "utilities.h"
@@ -637,21 +639,34 @@ void QDocDatabase::initializeDB()
 
   If the QML module id is empty, looks up the QML type by
   \a name only.
+
+  When \a tree is given, the lookup is restricted to that
+  tree instead of searching the whole forest.
  */
-QmlTypeNode *QDocDatabase::findQmlType(const QString &qmid, const QString &name, const Node *relative)
+QmlTypeNode *QDocDatabase::findQmlType(const QString &qmid, const QString &name,
+                                       const Node *relative, Tree *tree)
 {
     if (!qmid.isEmpty()) {
-        if (auto *qcn = m_forest.lookupQmlType(qmid + u"::"_s + name, relative); qcn)
+        QmlTypeNode *qcn = tree
+                ? tree->lookupQmlType(qmid + u"::"_s + name, relative)
+                : m_forest.lookupQmlType(qmid + u"::"_s + name, relative);
+        if (qcn)
             return qcn;
     }
 
     // Try unqualified lookup first (uses context-aware disambiguation)
-    if (auto *qcn = m_forest.lookupQmlType(name, relative); qcn)
+    QmlTypeNode *qcn = tree
+            ? tree->lookupQmlType(name, relative)
+            : m_forest.lookupQmlType(name, relative);
+    if (qcn)
         return qcn;
 
     // Fallback to path-based search
     QStringList path(name);
-    return static_cast<QmlTypeNode *>(m_forest.findNodeByNameAndType(path, &Node::isQmlType));
+    Node *node = tree
+            ? tree->findNodeByNameAndType(path, &Node::isQmlType)
+            : findNodeByNameAndType(path, &Node::isQmlType);
+    return static_cast<QmlTypeNode *>(node);
 }
 
 /*!
@@ -913,6 +928,10 @@ const NodeMultiMap &QDocDatabase::getSinceMap(const QString &key)
   Performs several housekeeping tasks prior to generating the
   documentation. These tasks create required data structures
   and resolve links.
+
+  The order of operations is important in some cases. For example,
+  the call to removePrivateAndInternalBases must follow the call to
+  markUndocumentedChildrenInternal to ensure correct behavior.
  */
 void QDocDatabase::resolveStuff()
 {
@@ -924,10 +943,10 @@ void QDocDatabase::resolveStuff()
         primaryTreeRoot()->resolveRelates();
         primaryTreeRoot()->normalizeOverloads();
         primaryTree()->markDontDocumentNodes();
-        primaryTree()->removePrivateAndInternalBases(primaryTreeRoot());
         primaryTree()->resolveProperties();
         primaryTree()->validatePropertyDocumentation(primaryTreeRoot());
         primaryTreeRoot()->markUndocumentedChildrenInternal();
+        primaryTree()->removePrivateAndInternalBases(primaryTreeRoot());
         primaryTreeRoot()->resolveQmlInheritance();
         primaryTree()->resolveTargets(primaryTreeRoot());
         primaryTree()->resolveCppToQmlLinks();
@@ -1194,18 +1213,14 @@ void QDocDatabase::resolveProxies()
 const FunctionNode *QDocDatabase::findFunctionNode(const QString &target, const Node *relative,
                                                    Genus genus)
 {
-    QString signature;
     QString function = target;
-    qsizetype length = target.size();
-    if (function.endsWith("()"))
-        function.chop(2);
-    if (function.endsWith(QChar(')'))) {
-        qsizetype position = function.lastIndexOf(QChar('('));
-        signature = function.mid(position + 1, length - position - 2);
-        function = function.left(position);
-    }
-    QStringList path = function.split("::");
-    return m_forest.findFunctionNode(path, Parameters(signature), relative, genus);
+    const QString signature = Parameters::extractParameters(function);
+    const Parameters parameters(signature.trimmed());
+    if (!parameters.isValid())
+        return nullptr;
+
+    const QStringList path = function.split("::"_L1);
+    return m_forest.findFunctionNode(path, parameters, relative, genus);
 }
 
 /*!
@@ -1297,27 +1312,109 @@ const Node *QDocDatabase::findNodeForTarget(const QString &target, const Node *r
 }
 
 /*!
-    Finds the node for \a target with genus and module scoping.
+    Finds the node for \a target relative to \a relative, with genus and
+    module scoping.
 
-    When \a moduleName is non-empty, the search is scoped to that
-    module's tree. Function signatures (targets ending with \c{()})
-    are parsed and dispatched to function-specific lookup. QML
-    dot-path targets are resolved via import-aware type lookup when
-    the \a genus is QML.
+    When \a moduleName names a loaded module, the search is restricted
+    to that module's tree. Targets with a trailing parameter list use
+    function-specific lookup.
 
-    This overload extracts the dispatch logic from findNodeForAtom()
-    into a method that takes plain parameters instead of an Atom
-    pointer, enabling callers without Atom access (such as
-    LinkResolver) to use the same scoped lookup.
+    A target written in QML dot-path notation, such as
+    \c {Type.property} or \c {Module.Type}, resolves through the
+    import-aware QML lookup when \a origin is \l {LinkReferenceOrigin}
+    {LinkReferenceOrigin::Explicit} and the \a genus is QML or
+    DontCare. Automatically produced references keep the historical
+    interpretation, and an explicit non-QML genus remains a
+    restriction the QML lookup does not bypass. URL-like targets, HTML
+    filenames, and titles containing spaces keep their ordinary
+    interpretation.
+
+    QML lookup uses the import list and logical module of the QML type
+    enclosing \a relative to interpret references in member documentation.
+    General lookup keeps \a relative as its context. Ordinary QML name
+    lookup takes precedence over import-alias expansion. Explicit QML genus
+    links retain type-only lookup as a fallback.
+
+    The \a searchFlags preserve link criteria, including restrictions to
+    attached properties, through both QML and general lookup.
+
+    A fragment in a QML dot-path target must exist in the target
+    documentation. When \a ref is non-null, it receives the fragment's
+    identifier on success.
 */
 const Node *QDocDatabase::findNodeForTarget(const QString &target, const Node *relative,
                                             Genus genus, const QString &moduleName,
-                                            QString *ref)
+                                            QString *ref, LinkReferenceOrigin origin,
+                                            int searchFlags)
 {
     if (target.isEmpty())
         return relative;
 
     Tree *domain = moduleName.isEmpty() ? nullptr : findTree(moduleName);
+    const int flags = SearchBaseClasses | SearchEnumValues | searchFlags;
+
+    const Node *qmlContext = relative;
+    while (qmlContext && !qmlContext->isQmlType()) {
+        const Node *parent = qmlContext->parent();
+        if (!parent || parent->genus() != Genus::QML)
+            break;
+        qmlContext = parent;
+    }
+
+    QStringList targetPath = Utilities::pathAndFragment(target);
+    const QString first = targetPath.first().trimmed();
+    QString qmlName = first;
+    Parameters::extractParameters(qmlName);
+
+    const bool qmlDotPath =
+            origin == LinkReferenceOrigin::Explicit
+            && (genus == Genus::DontCare || genus == Genus::QML)
+            && qmlName.contains('.'_L1)
+            && !qmlName.contains("::"_L1)
+            && !qmlName.contains("://"_L1)
+            && !qmlName.contains(' '_L1)
+            && !qmlName.endsWith(".html"_L1);
+
+    auto withFragment = [targetPath, ref](const Node *node) -> const Node * {
+        QString localRef;
+        node = setReferenceFromFragment(targetPath.value(1), node, localRef);
+        if (node && ref)
+            *ref = localRef;
+        return node;
+    };
+
+    auto findQmlDotPathNode = [this, qmlContext, domain, &withFragment, genus, flags](const QString &path)
+            -> const Node *
+    {
+        const Node *node = findQmlNode(path, qmlContext, FindFlags::fromInt(flags), domain);
+
+        if (!node && qmlContext && qmlContext->isQmlType()) {
+            const QmlTypeNode *qmlRelative = static_cast<const QmlTypeNode *>(qmlContext);
+            const QStringList pieces = path.split('.'_L1);
+            if (pieces.size() >= 2) {
+                for (const ImportRec &import : qmlRelative->importList()) {
+                    if (import.m_importId.isEmpty() || import.m_importId != pieces.first())
+                        continue;
+                    const QString qmid = import.m_importUri.isEmpty()
+                            ? import.m_moduleName
+                            : import.m_importUri;
+                    const QString qualifiedPath = qmid + path.mid(pieces.first().size());
+                    node = findQmlNode(qualifiedPath, qmlContext, FindFlags::fromInt(flags),
+                                       domain);
+                    if (node)
+                        break;
+                }
+            }
+        }
+
+        if (!node && genus == Genus::QML)
+            node = findTypeNode(path, qmlContext, genus);
+
+        // The type-only fallback can return a node from another tree.
+        if (node && domain && node->tree() != domain)
+            node = nullptr;
+        return withFragment(node);
+    };
 
     if (domain) {
         const Node *node = nullptr;
@@ -1325,34 +1422,21 @@ const Node *QDocDatabase::findNodeForTarget(const QString &target, const Node *r
             node = domain->findNodeByNameAndType(QStringList(target), &Node::isPageNode);
         } else if (target.endsWith(')'_L1)) {
             QString function = target;
-            QString signature;
-            if (function.endsWith("()"_L1))
-                function.chop(2);
-            if (function.endsWith(')'_L1)) {
-                qsizetype position = function.lastIndexOf('('_L1);
-                signature = function.mid(position + 1, function.size() - position - 2);
-                function = function.left(position);
-            }
-            QStringList path = function.split("::"_L1);
-            node = domain->findFunctionNode(path, Parameters(signature), nullptr, genus);
+            const QString signature = Parameters::extractParameters(function);
+            const Parameters parameters(signature.trimmed());
+
+            const QStringList path = function.split("::"_L1);
+            if (parameters.isValid())
+                node = domain->findFunctionNode(path, parameters, nullptr, genus);
         }
         if (node)
             return node;
 
-        if (genus == Genus::QML && target.contains('.'_L1) && !target.contains("::"_L1)) {
-            int typeFlags = SearchBaseClasses | SearchEnumValues | TypesOnly;
-            QStringList path = target.split('.'_L1);
-            node = domain->findNode(path, relative, typeFlags, genus);
-            if (node)
-                return node;
-            if (path.size() > 1) {
-                node = domain->findNode(QStringList{path.last()}, relative, typeFlags, genus);
-                if (node && node->isQmlType())
-                    return node;
-            }
+        if (qmlDotPath) {
+            if (const Node *qmlNode = findQmlDotPathNode(first))
+                return qmlNode;
         }
 
-        int flags = SearchBaseClasses | SearchEnumValues;
         QStringList nodePath = target.split("::"_L1);
         if (relative && relative->tree()->physicalModuleName() != domain->physicalModuleName())
             relative = nullptr;
@@ -1364,7 +1448,6 @@ const Node *QDocDatabase::findNodeForTarget(const QString &target, const Node *r
         return result;
     }
 
-    // Forest-wide search: function signatures, QML dot-paths, then general.
     if (target.endsWith(".html"_L1))
         return findNodeByNameAndType(QStringList(target), &Node::isPageNode);
 
@@ -1374,14 +1457,11 @@ const Node *QDocDatabase::findNodeForTarget(const QString &target, const Node *r
             return node;
     }
 
-    if (genus == Genus::QML && target.contains('.'_L1) && !target.contains("::"_L1)) {
-        const Node *node = findTypeNode(target, relative, genus);
-        if (node)
-            return node;
+    if (qmlDotPath) {
+        if (const Node *qmlNode = findQmlDotPathNode(first))
+            return qmlNode;
     }
 
-    QStringList targetPath = Utilities::pathAndFragment(target);
-    int flags = SearchBaseClasses | SearchEnumValues;
     QString localRef;
     const Node *node = findNodeForTarget(targetPath, relative, genus, localRef, flags);
     if (node) {
@@ -1427,29 +1507,15 @@ void QDocDatabase::readIndexes(const QStringList &indexFiles)
 /*!
   Generates a qdoc index file and writes it to \a fileName. The
   index file is generated with the parameters \a url, \a title,
-  and \a hrefGenerator.
-
-  The \a hrefGenerator is used to compute document locations (hrefs)
-  for nodes. For index files, this should be the HTML generator
-  to ensure correct .html file extensions in the generated hrefs.
-  If null, defaults to the HTML generator.
+  and \a context, which supplies publication locations and serialization
+  policy independently of the rendering implementation.
  */
 void QDocDatabase::generateIndex(const QString &fileName, const QString &url, const QString &title,
-                                 const Generator *hrefGenerator)
+                                 const IndexSerializationContext &context)
 {
-    // Resolve generator before modifying any state
-    const Generator *generator = hrefGenerator;
-    if (!generator)
-        generator = Generator::generatorForFormat(u"HTML"_s);
-    if (!generator) {
-        qCWarning(lcQdoc) << "Cannot generate index file: no href generator available"
-                             " (HTML generator missing)";
-        return;
-    }
-
     QString t = fileName.mid(fileName.lastIndexOf(QChar('/')) + 1);
     primaryTree()->setIndexFileName(t);
-    QDocIndexFiles::qdocIndexFiles()->generateIndex(fileName, url, title, generator);
+    QDocIndexFiles::qdocIndexFiles()->generateIndex(fileName, url, title, context);
     QDocIndexFiles::destroyQDocIndexFiles();
 }
 
@@ -1670,6 +1736,118 @@ void QDocDatabase::mergeCollections(CollectionNode *c)
 }
 
 /*!
+    Returns the node to a piece of QML API documentation that corresponds to
+    the given \a path, or \c nullptr if the path cannot be resolved.
+    The \a relative node specifies where the link or reference was used.
+    The \a flags let the caller specify or restrict the types of nodes to
+    find or prioritize, such as attached properties instead of regular
+    properties.
+
+    Searches only \a tree when provided, or the whole forest otherwise.
+
+    This function doesn't handle the use of fragments to refer to elements in
+    the target documentation.
+*/
+const Node *QDocDatabase::findQmlNode(const QString &path, const Node *relative, FindFlags flags,
+                                    Tree *tree)
+{
+    QString qmlPath = path;
+    const QString signature = Parameters::extractParameters(qmlPath);
+    const bool findFunction = !signature.isNull();
+    QStringList pieces;
+    for (const QString &piece : qmlPath.split('.'_L1))
+        pieces.append(piece.split("::"_L1));
+
+    // Try to resolve a leading QML module name.
+    QString candidateName;
+    const Node *moduleNode = nullptr;
+    qsizetype modulePrefixSize = 0;
+    for (; modulePrefixSize < pieces.size(); ++modulePrefixSize) {
+        candidateName += pieces.at(modulePrefixSize);
+        const Node *node = tree
+                ? tree->findNodeByNameAndType({candidateName}, &Node::isQmlModule)
+                : findNodeByNameAndType({candidateName}, &Node::isQmlModule);
+        if (!node)
+            break;
+
+        moduleNode = node;
+        candidateName += '.'_L1;
+    }
+
+    if (modulePrefixSize == pieces.size())
+        return findFunction ? nullptr : moduleNode;
+
+    QmlTypeNode *qmlType = nullptr;
+    if (moduleNode) {
+        pieces.remove(0, modulePrefixSize);
+        qmlType = findQmlType(moduleNode->name(), pieces.takeFirst(), relative, tree);
+    } else
+        qmlType = findQmlType(pieces.takeFirst(), relative, tree);
+
+    if (!qmlType || pieces.isEmpty())
+        return findFunction ? nullptr : qmlType;
+
+    const auto searchType = flags.testFlag(QmlAttachedProperties)
+            ? Aggregate::AttachedProperties : Aggregate::UnattachedProperties;
+    const auto findProperty = [searchType](const QmlTypeNode *type, const QString &name)
+            -> const QmlPropertyNode * {
+        const QmlPropertyNode *property = type->hasQmlProperty(name, searchType);
+        if (!property && searchType == Aggregate::UnattachedProperties)
+            property = type->hasQmlProperty(name, Aggregate::AttachedProperties);
+        return property;
+    };
+
+    // Consume a property only when its type can be followed. Otherwise the
+    // remaining name may be a documented group such as "values.integer".
+    while (pieces.size() > 1) {
+        const QmlPropertyNode *property = findProperty(qmlType, pieces.first());
+        if (!property)
+            break;
+
+        QmlTypeNode *const nextType = moduleNode
+                ? findQmlType(moduleNode->name(), property->dataType(), relative, tree)
+                : findQmlType(property->dataType(), relative, tree);
+        if (!nextType)
+            break;
+
+        qmlType = nextType;
+        pieces.removeFirst();
+    }
+
+    if (findFunction) {
+        if (flags.testFlag(QmlAttachedProperties) || pieces.size() != 1)
+            return nullptr;
+        const Parameters parameters(signature.trimmed());
+        if (!parameters.isValid())
+            return nullptr;
+        return qmlType->findFunctionChild(pieces.first(), parameters);
+    }
+
+    const QString memberName = pieces.join('.'_L1);
+    if (const QmlPropertyNode *property = findProperty(qmlType, memberName))
+        return property;
+
+    if (flags.testFlag(QmlAttachedProperties))
+        return nullptr;
+    return qmlType->findChildNode(memberName, Genus::QML);
+}
+
+/*!
+    Resolves \a fragment in the documentation of \a node and stores its
+    reference in \a ref. Returns \c nullptr if the fragment cannot be
+    resolved. An empty fragment leaves the node unchanged.
+*/
+const Node *QDocDatabase::setReferenceFromFragment(const QString &fragment, const Node *node,
+                                                   QString &ref)
+{
+    if (!node || fragment.isEmpty())
+        return node;
+
+    ref = node->tree()->getRef(fragment, node);
+    return ref.isEmpty() ? nullptr : node;
+}
+
+/*!
   Searches for the node that matches the path in \a atom and the
   specified \a genus. The \a relative node is used if the first
   leg of the path is empty, i.e. if the path begins with '#'.
@@ -1686,14 +1864,24 @@ const Node *QDocDatabase::findNodeForAtom(const Atom *a, const Node *relative, Q
     Atom *atom = const_cast<Atom *>(a);
     QStringList targetPath = Utilities::pathAndFragment(atom->string());
     QString first = targetPath.first().trimmed();
+    const QString fragment = targetPath.value(1);
 
     Tree *domain = nullptr;
 
-    if (atom->isLinkAtom()) {
+    if (atom->isLinkAtom() || atom->type() == Atom::Link) {
         if (auto *atomDomain = atom->domain())
             domain = atomDomain;
         if (atom->genus() != Genus::DontCare)
             genus = atom->genus();
+
+        QString qmlName = first;
+        Parameters::extractParameters(qmlName);
+        if (!qmlName.contains("://"_L1) && !qmlName.contains(' '_L1)
+            && !qmlName.endsWith(".html"_L1) && qmlName.contains('.'_L1)) {
+            const auto flags = FindFlags::fromInt(a->flags());
+            if (const Node *found = findQmlNode(first, relative, flags))
+                return setReferenceFromFragment(fragment, found, ref);
+        }
     }
 
     if (first.isEmpty())
@@ -1702,18 +1890,13 @@ const Node *QDocDatabase::findNodeForAtom(const Atom *a, const Node *relative, Q
         if (first.endsWith(".html"))
             node = domain->findNodeByNameAndType(QStringList(first), &Node::isPageNode);
         else if (first.endsWith(QChar(')'))) {
-            QString signature;
             QString function = first;
-            qsizetype length = first.size();
-            if (function.endsWith("()"))
-                function.chop(2);
-            if (function.endsWith(QChar(')'))) {
-                qsizetype position = function.lastIndexOf(QChar('('));
-                signature = function.mid(position + 1, length - position - 2);
-                function = function.left(position);
-            }
-            QStringList path = function.split("::");
-            node = domain->findFunctionNode(path, Parameters(signature), nullptr, genus);
+            const QString signature = Parameters::extractParameters(function);
+            const Parameters parameters(signature.trimmed());
+
+            const QStringList path = function.split("::"_L1);
+            if (parameters.isValid())
+                node = domain->findFunctionNode(path, parameters, nullptr, genus);
         }
         if (node == nullptr) {
             int flags = SearchBaseClasses | SearchEnumValues;
@@ -1736,16 +1919,8 @@ const Node *QDocDatabase::findNodeForAtom(const Atom *a, const Node *relative, Q
             if (genus == Genus::QML && first.contains('.') && !first.contains("::")) {
                 // Try import-aware lookup using findTypeNode logic
                 node = findTypeNode(first, relative, genus);
-                if (node) {
-                    // Handle any fragment reference
-                    targetPath.removeFirst();
-                    if (!targetPath.isEmpty()) {
-                        ref = node->root()->tree()->getRef(targetPath.first(), node);
-                        if (ref.isEmpty())
-                            node = nullptr;
-                    }
-                    return node;
-                }
+                if (node)
+                    return setReferenceFromFragment(fragment, node, ref);
             }
             return findNodeForTarget(targetPath, relative, genus, ref, atom->flags());
         }

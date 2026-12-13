@@ -6,14 +6,18 @@
 #include "container_qpainter.h"
 
 #include <QDebug>
+#include <QHelpEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QScrollBar>
 #include <QStyle>
+#include <QToolTip>
 
 #if QLITEHTML_HAS_QPRINTER
 #include <QtPrintSupport/qprinter.h>
 #endif
+
+QT_BEGIN_NAMESPACE
 
 const int kScrollBarStep = 40;
 
@@ -422,6 +426,9 @@ QLiteHtmlWidget::QLiteHtmlWidget(QWidget *parent)
                  Qt::QueuedConnection);
     });
     d->documentContainer.setClipboardCallback([this](bool yes) { emit copyAvailable(yes); });
+    d->documentContainer.setRepaintCallback([this](const QRect &documentRect) {
+        viewport()->update(fromVirtual(documentRect.translated(-scrollPosition())));
+    });
 
     // TODO adapt mastercss to palette (default text & background color)
     d->context.setMasterStyleSheet(master_css);
@@ -664,6 +671,24 @@ void QLiteHtmlWidget::mouseDoubleClickEvent(QMouseEvent *event)
     }
 }
 
+bool QLiteHtmlWidget::viewportEvent(QEvent *event)
+{
+    if (event->type() == QEvent::ToolTip) {
+        auto helpEvent = static_cast<QHelpEvent *>(event);
+        QPoint viewportPos;
+        QPoint pos;
+        htmlPos(helpEvent->pos(), &viewportPos, &pos);
+        if (d->documentContainer.isAnimationAt(pos)) {
+            QToolTip::showText(helpEvent->globalPos(), tr("Play or pause the animation."), viewport());
+        } else {
+            QToolTip::hideText();
+            event->ignore();
+        }
+        return true;
+    }
+    return QAbstractScrollArea::viewportEvent(event);
+}
+
 void QLiteHtmlWidget::leaveEvent(QEvent *event)
 {
     Q_UNUSED(event)
@@ -787,3 +812,5 @@ QRect QLiteHtmlWidget::fromVirtual(const QRect &r) const
                   int(r.height() * d->zoomFactor + 0.5) + 1};
     return {tl, s};
 }
+
+QT_END_NAMESPACE

@@ -19,6 +19,7 @@
 #include "inclusionfilter.h"
 #include "node.h"
 #include "nodecontext.h"
+#include "nodedescription.h"
 #include "propertynode.h"
 #include "quoter.h"
 #include "qdocdatabase.h"
@@ -37,7 +38,9 @@
 #include <QtCore/qregularexpression.h>
 #include <QtCore/qversionnumber.h>
 
+#include <algorithm>
 #include <cctype>
+#include <iterator>
 
 QT_BEGIN_NAMESPACE
 
@@ -412,8 +415,8 @@ qsizetype DocBookGenerator::generateAtom(const Atom *atom, const Node *relative,
         } else if (atom->string() == QLatin1String("annotatedexamples")
                 || atom->string() == QLatin1String("annotatedattributions")) {
             const NodeMultiMap things = atom->string() == QLatin1String("annotatedexamples")
-                                        ? m_qdb->getAttributions()
-                                        : m_qdb->getExamples();
+                                        ? m_qdb->getExamples()
+                                        : m_qdb->getAttributions();
             generateAnnotatedLists(relative, things, atom->string());
             hasGeneratedSomething = !things.isEmpty();
         } else if (atom->string() == QLatin1String("classes")
@@ -1395,17 +1398,26 @@ void DocBookGenerator::generateAnnotatedList(const Node *relative, const NodeLis
         m_writer->writeAttribute("role", selector);
         newLine();
 
-        NodeList members{nodeList};
+        NodeList members;
+        members.reserve(nodeList.size());
+        std::copy_if(nodeList.cbegin(), nodeList.cend(), std::back_inserter(members),
+                     [&policy](const Node *n) {
+                         const NodeContext context = n->createContext();
+                         return InclusionFilter::isIncluded(policy, context) && !n->isDeprecated();
+                     });
+
         if (sortOrder == Qt::DescendingOrder)
             std::sort(members.rbegin(), members.rend(), Node::nodeSortKeyOrNameLessThan);
         else
             std::sort(members.begin(), members.end(), Node::nodeSortKeyOrNameLessThan);
-        const InclusionPolicy policy = Config::instance().createInclusionPolicy();
-        for (const auto &node : std::as_const(members)) {
-            const NodeContext context = node->createContext();
-            if (!InclusionFilter::isIncluded(policy, context) || node->isDeprecated())
-                continue;
 
+        // Multiple nodes may share a documentation page; list each page only once.
+        auto sameLocation = [this](const Node *a, const Node *b) {
+            return fullDocumentLocation(a) == fullDocumentLocation(b);
+        };
+        members.erase(std::unique(members.begin(), members.end(), sameLocation), members.end());
+
+        for (const auto &node : std::as_const(members)) {
             if (noItemsHaveTitle) {
                 m_writer->writeStartElement(dbNamespace, "listitem");
                 newLine();
@@ -1764,24 +1776,24 @@ void DocBookGenerator::generateBrief(const Node *node)
 
 bool DocBookGenerator::generateSince(const Node *node)
 {
-    // From Generator::generateSince.
-    if (!node->since().isEmpty()) {
-        m_writer->writeStartElement(dbNamespace, "para");
-        if (node->isSharedCommentNode()) {
-            const auto &collective = static_cast<const SharedCommentNode *>(node)->collective();
-            QString typeStr = collective.size() > 1 ? typeString(collective.first()) + "s" : typeString(node);
-            m_writer->writeCharacters("These " + typeStr + " were introduced in ");
-        } else {
-            m_writer->writeCharacters("This " + typeString(node) + " was introduced in ");
-        }
-        m_writer->writeCharacters(formatSince(node) + ".");
-        m_writer->writeEndElement(); // para
-        newLine();
+    if (node->since().isEmpty())
+        return false;
 
-        return true;
-    }
+    const auto *shared = node->isSharedCommentNode()
+            ? static_cast<const SharedCommentNode *>(node) : nullptr;
+    const bool plural = shared && shared->collective().size() > 1;
+    const Node *described = plural ? shared->collective().first() : node;
+    const auto number = plural ? NodeText::GrammaticalNumber::Plural
+                               : NodeText::GrammaticalNumber::Singular;
 
-    return false;
+    m_writer->writeStartElement(dbNamespace, "para");
+    m_writer->writeCharacters((plural ? "These "_L1 : "This "_L1)
+                              + NodeText::nodeTypeDescription(described, number)
+                              + (plural ? " were introduced in "_L1 : " was introduced in "_L1)
+                              + formatSince(node) + "."_L1);
+    m_writer->writeEndElement(); // para
+    newLine();
+    return true;
 }
 
 /*!
@@ -2510,6 +2522,13 @@ void DocBookGenerator::generateQmlRequisites(const QmlTypeNode *qcn)
 bool DocBookGenerator::generateStatus(const Node *node)
 {
     // From Generator::generateStatus.
+    const auto *shared = node->isSharedCommentNode()
+            ? static_cast<const SharedCommentNode *>(node) : nullptr;
+    const bool plural = shared && !shared->isPropertyGroup() && shared->collective().size() > 1;
+    const QString subject = plural
+            ? "These "_L1 + NodeText::nodeTypeDescription(shared->collective().first(), NodeText::GrammaticalNumber::Plural) + " are"_L1
+            : "This "_L1 + NodeText::nodeTypeDescription(node) + " is"_L1;
+
     switch (node->status()) {
     case Status::Active:
         // Output the module 'state' description if set.
@@ -2517,7 +2536,7 @@ bool DocBookGenerator::generateStatus(const Node *node)
             const QString &state = static_cast<const CollectionNode*>(node)->state();
             if (!state.isEmpty()) {
                 m_writer->writeStartElement(dbNamespace, "para");
-                m_writer->writeCharacters("This " + typeString(node) + " is in ");
+                m_writer->writeCharacters("This " + NodeText::nodeTypeDescription(node) + " is in ");
                 m_writer->writeStartElement(dbNamespace, "emphasis");
                 m_writer->writeCharacters(state);
                 m_writer->writeEndElement(); // emphasis
@@ -2529,8 +2548,8 @@ bool DocBookGenerator::generateStatus(const Node *node)
         }
         if (const auto &version = node->deprecatedSince(); !version.isEmpty()) {
             m_writer->writeStartElement(dbNamespace, "para");
-            m_writer->writeCharacters("This " + typeString(node)
-                                      + " is scheduled for deprecation in version "
+            m_writer->writeCharacters(subject
+                                      + " scheduled for deprecation in version "
                                       + version + ".");
             m_writer->writeEndElement(); // para
             newLine();
@@ -2545,7 +2564,7 @@ bool DocBookGenerator::generateStatus(const Node *node)
                 Config::instance()
                         .get(CONFIG_PRELIMINARY + Config::dot + CONFIG_DESCRIPTION)
                         .asString()
-                        .replace('\1'_L1, typeString(node)));
+                        .replace('\1'_L1, NodeText::nodeTypeDescription(node)));
         m_writer->writeEndElement(); // emphasis
         m_writer->writeEndElement(); // para
         newLine();
@@ -2556,14 +2575,15 @@ bool DocBookGenerator::generateStatus(const Node *node)
             m_writer->writeStartElement(dbNamespace, "emphasis");
             m_writer->writeAttribute("role", "bold");
         }
-        m_writer->writeCharacters("This " + typeString(node) + " is deprecated");
+        m_writer->writeCharacters(subject + " deprecated");
         if (const QString &version = node->deprecatedSince(); !version.isEmpty()) {
             m_writer->writeCharacters(" since ");
             if (node->isQmlNode() && !node->logicalModuleName().isEmpty())
                 m_writer->writeCharacters(node->logicalModuleName() + " ");
             m_writer->writeCharacters(version);
         }
-        m_writer->writeCharacters(". We strongly advise against using it in new code.");
+        m_writer->writeCharacters(". We strongly advise against using "
+                                  + (plural ? "them"_L1 : "it"_L1) + " in new code.");
         if (node->isAggregate())
             m_writer->writeEndElement(); // emphasis
         m_writer->writeEndElement(); // para
@@ -2660,7 +2680,7 @@ bool DocBookGenerator::generateThreadSafeness(const Node *node)
         m_writer->writeStartElement(dbNamespace, "warning");
         newLine();
         m_writer->writeStartElement(dbNamespace, "para");
-        m_writer->writeCharacters("This " + typeString(node) + " is not ");
+        m_writer->writeCharacters("This " + NodeText::nodeTypeDescription(node) + " is not ");
         generateSimpleLink(linkReentrant, "reentrant");
         m_writer->writeCharacters(".");
         m_writer->writeEndElement(); // para
@@ -2674,7 +2694,7 @@ bool DocBookGenerator::generateThreadSafeness(const Node *node)
         m_writer->writeStartElement(dbNamespace, "para");
 
         if (node->isAggregate()) {
-            m_writer->writeCharacters("All functions in this " + typeString(node) + " are ");
+            m_writer->writeCharacters("All functions in this " + NodeText::nodeTypeDescription(node) + " are ");
             if (ts == Node::ThreadSafe)
                 generateSimpleLink(linkThreadSafe, "thread-safe");
             else
@@ -2731,7 +2751,7 @@ bool DocBookGenerator::generateThreadSafeness(const Node *node)
                 }
             }
         } else {
-            m_writer->writeCharacters("This " + typeString(node) + " is ");
+            m_writer->writeCharacters("This " + NodeText::nodeTypeDescription(node) + " is ");
             if (ts == Node::ThreadSafe)
                 generateSimpleLink(linkThreadSafe, "thread-safe");
             else
@@ -4329,7 +4349,11 @@ void DocBookGenerator::generateEnumValue(const QString &enumValue, const Node *r
     // From CppCodeMarker::markedUpEnumValue, simplifications from Generator::plainCode (removing
     // <@op>). With respect to CppCodeMarker::markedUpEnumValue, the order of generation of parents
     // must be reversed so that they are processed in the order
-    const auto *node = relative->parent();
+    // A related nonmember is documented under the related class, but its values are qualified
+    // with the C++ scope in which the enum was declared, so start the scope walk from the
+    // declaration parent.
+    const auto *node = relative->declarationParent() ? relative->declarationParent()
+                                                     : relative->parent();
 
     const NativeEnum *nativeEnum{nullptr};
     if (auto *ne_if = dynamic_cast<const NativeEnumInterface *>(relative))

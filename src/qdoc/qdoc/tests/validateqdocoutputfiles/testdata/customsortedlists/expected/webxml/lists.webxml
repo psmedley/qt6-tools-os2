@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <WebXML>
     <document>
-        <page name="lists.html" href="lists.html" status="active" location="test.qdoc" documented="true" subtype="page" title="Assorted lists" fulltitle="Assorted lists" subtitle="">
+        <page name="lists.html" href="lists.html" status="active" location="test.qdoc" documented="true" subtype="page" title="Assorted lists" fulltitle="Assorted lists">
             <contents name="generatelist" title="\generatelist" level="1"/>
             <contents name="descending" title="descending" level="2"/>
             <contents name="annotatedlist" title="\annotatedlist" level="1"/>
@@ -62,6 +62,16 @@
                                 <para>sort key: A</para>
                             </item>
                         </row>
+                        <row>
+                            <item>
+                                <para>
+                                    <link raw="Identifier brief" href="e.html" type="page" page="Identifier brief"/>
+                                </para>
+                            </item>
+                            <item>
+                                <para>qt_add_qml_module registers a QML module.</para>
+                            </item>
+                        </row>
                     </table>
                 </section>
                 <section id="descending">
@@ -105,6 +115,16 @@
                             </item>
                             <item>
                                 <para>sort key: A</para>
+                            </item>
+                        </row>
+                        <row>
+                            <item>
+                                <para>
+                                    <link raw="Identifier brief" href="e.html" type="page" page="Identifier brief"/>
+                                </para>
+                            </item>
+                            <item>
+                                <para>qt_add_qml_module registers a QML module.</para>
                             </item>
                         </row>
                     </table>

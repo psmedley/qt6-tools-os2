@@ -20,6 +20,7 @@ qt_internal_add_test(tst_QDoc
         boundaries/filesystem/catch_directorypath.cpp
         filesystem/catch_fileresolver.cpp
         node/catch_genustypes.cpp
+        node/catch_findflags.cpp
         inclusion/catch_inclusionstrategytests.cpp
         outputproducerregistry/catch_outputproducerregistry.cpp
         ../../src/qdoc/boundaries/filesystem/filepath.cpp
@@ -29,7 +30,21 @@ qt_internal_add_test(tst_QDoc
         ../../src/qdoc/outputproducerregistry.cpp
         ../../src/qdoc/genustypes.h
         parameters/catch_parameter.cpp
+        parameters/catch_parameters.cpp
         ../../src/qdoc/parameter.cpp
+        ../../src/qdoc/parameters.cpp
+        ../../src/qdoc/codechunk.cpp
+        ../../src/qdoc/tokenizer.cpp
+        location/catch_location.cpp
+        text/catch_text.cpp
+        text/qdocdatabase_stub.cpp
+        ../../src/qdoc/atom.cpp
+        ../../src/qdoc/config.cpp
+        ../../src/qdoc/location.cpp
+        ../../src/qdoc/qdoccommandlineparser.cpp
+        ../../src/qdoc/qdoclogging.cpp
+        ../../src/qdoc/outputdirectory.cpp
+        ../../src/qdoc/text.cpp
     INCLUDE_DIRECTORIES
         ../../src/
     LIBRARIES
@@ -55,7 +70,6 @@ qt_internal_extend_target(tst_QDoc
         ir/catch_signaturespan.cpp
         ir/catch_sorting.cpp
         ../../src/qdoc/injabridge.cpp
-        ../../src/qdoc/qdoclogging.cpp
         ../../src/qdoc/textutils.cpp
         ../../src/qdoc/ir/member.cpp
         ../../src/qdoc/ir/builder.cpp
@@ -73,4 +87,5 @@ qt_internal_extend_target(tst_QDoc
         nlohmann_json::nlohmann_json
     DEFINES
         QDOC_TEMPLATE_GENERATOR_ENABLED
+        QDOC_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../src/qdoc/templates"
 )

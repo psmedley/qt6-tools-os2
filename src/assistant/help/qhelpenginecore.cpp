@@ -1,6 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:significant reason:default
+// Qt-Security score:critical reason:data-parser
 
 #include "qhelpenginecore.h"
 #include "qhelpcollectionhandler_p.h"
@@ -105,10 +105,10 @@ bool QHelpEngineCorePrivate::setup()
 
     The core help engine has two modes:
     \list
-        \li Read-only mode, where the help collection file is not changed
-            unless explicitly requested. This also works if the
-            collection file is in a read-only location,
-            and is the default.
+        \li Read-only mode, where the help collection file is never changed.
+            Functions that would modify it fail and return \c false.
+            This also works if the collection file is in a read-only
+            location, and is the default.
         \li Fully writable mode, which requires the help collection
             file to be writable.
     \endlist
@@ -216,7 +216,12 @@ void QHelpEngineCore::setCollectionFile(const QString &fileName)
     In this case, some functionality won't be accessible,
     like registering additional documentation, filter editing,
     or any action that would require changes to the
-    collection file. Setting it to \c false enables the full
+    collection file. The collection file is opened in read-only
+    mode, and functions that would change it, such as
+    registerDocumentation(), addCustomFilter() or setCustomValue(),
+    fail and return \c false. The active filter is kept in memory
+    only and is not saved in the collection file.
+    Setting it to \c false enables the full
     functionality of the help engine.
 
     By default, this property is \c true.
@@ -258,6 +263,10 @@ QHelpFilterEngine *QHelpEngineCore::filterEngine() const
     the times, this function does not have to be called
     explicitly because getter functions which depend on a correctly
     set up help engine do that themselves.
+
+    In read-only mode, the collection file must already exist and be
+    non-empty, since it is never created or modified. Otherwise, this
+    function fails and error() returns a description of the problem.
 
     \note \c{qsqlite4.dll} needs to be deployed with the application as the
     help system uses the sqlite driver when loading help collections.
@@ -462,7 +471,8 @@ QStringList QHelpEngineCore::filterAttributes(const QString &filterName) const
 
     Setting this property will save the new custom filter permanently in the
     help collection file. To set a custom filter without saving it
-    permanently, disable the auto save filter mode.
+    permanently, disable the auto save filter mode. In \l readOnly
+    mode, the filter is never saved.
 
     \sa autoSaveFilter()
 */
@@ -485,7 +495,7 @@ void QHelpEngineCore::setCurrentFilter(const QString &filterName)
     if (!d->setup() || filterName == d->currentFilter)
         return;
     d->currentFilter = filterName;
-    if (d->autoSaveFilter)
+    if (d->autoSaveFilter && !d->readOnly)
         d->collectionHandler->setCustomValue("CurrentFilter"_L1, d->currentFilter);
     emit currentFilterChanged(d->currentFilter);
 }
@@ -595,6 +605,11 @@ QUrl QHelpEngineCore::findFile(const QUrl &url) const
 /*!
     Returns the data of the file specified by \a url. If the
     file does not exist, an empty QByteArray is returned.
+
+    The data is returned exactly as it is stored in the help file, without
+    any filtering. Treat it as untrusted content: the caller is responsible
+    for displaying it in a suitably restricted environment. For more
+    information, see \l{qthelp-security-considerations}{Security Considerations}.
 
     \sa findFile()
 */
@@ -741,6 +756,7 @@ QString QHelpEngineCore::error() const
     If QHelpEngineCore is in auto save filter mode, the current filter is
     automatically saved when it is changed by the QHelpFilterEngine::setActiveFilter()
     function. The filter is saved persistently in the help collection file.
+    In \l readOnly mode, the filter is never saved.
 
     By default, this mode is on.
 */
@@ -815,7 +831,9 @@ static void requestContentHelper(QPromise<ContentResult> &promise, const Content
             if (contents.isEmpty())
                 continue;
 
-            QList<QHelpContentItem *> stack;
+            // Holds the chain of the current item's ancestors together with their depths.
+            // Depths are strictly increasing, but not necessarily contiguous.
+            QList<std::pair<int, QHelpContentItem *>> stack;
             QDataStream s(contents);
             while (true) {
                 int depth = 0;
@@ -840,24 +858,19 @@ static void requestContentHelper(QPromise<ContentResult> &promise, const Content
 // 3. When the previous depth was N, the next depth must be in range [0, N+1] inclusively.
 //    If next item's depth is M > N+1, we insert the item as its depth is N+1.
 
-                if (depth <= 0) {
-                    stack.clear();
-                } else if (depth < stack.size()) {
-                    stack = stack.sliced(0, depth);
-                } else if (depth > stack.size()) {
-                    // Fill the gaps with the last item from the stack (or with the root).
-                    // This branch handles the case when depths are broken, e.g. 0, 2, 2, 1.
-                    // In this case, the 1st item is a root, and 2nd - 4th are all direct
-                    // children of the 1st.
-                    QHelpContentItem *substituteItem =
-                            stack.isEmpty() ? rootItem.get() : stack.constLast();
-                    while (depth > stack.size())
-                        stack.append(substituteItem);
-                }
+                // The parent is the last item on the stack with a depth lower than the item's
+                // depth (or the root). When depths are broken, e.g. 0, 2, 2, 1, the gaps are
+                // implicitly filled with that parent. In this case, the 1st item is a root,
+                // and 2nd - 4th are all direct children of the 1st.
+                // Don't materialize the gaps, as the depth comes from untrusted data.
+                depth = qMax(depth, 0);
+                while (!stack.isEmpty() && stack.constLast().first >= depth)
+                    stack.removeLast();
 
                 const QUrl url = constructUrl(namespaceName, folderName, link);
-                QHelpContentItem *parent = stack.isEmpty() ? rootItem.get() : stack.constLast();
-                stack.push_back(createContentItem(title, url, parent));
+                QHelpContentItem *parent = stack.isEmpty() ? rootItem.get()
+                                                           : stack.constLast().second;
+                stack.push_back({depth, createContentItem(title, url, parent)});
             }
         }
     }

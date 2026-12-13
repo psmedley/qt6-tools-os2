@@ -10,6 +10,9 @@
 #include "outputcontext.h"
 #include "filesystem/fileresolver.h"
 
+#include <QtCore/QStringList>
+
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -48,8 +51,10 @@ namespace IR { struct AllMembersIR; struct Document; class ListExpander; }
 class TemplateGenerator : public OutputProducer, public DocumentationHandler
 {
 public:
+    using RenderFailureHandler = std::function<void(const QString &message)>;
+
     explicit TemplateGenerator(FileResolver &fileResolver, QDocDatabase &qdb,
-                               const QString &format = QString());
+                               const QString &format, RenderFailureHandler reportFailure);
     ~TemplateGenerator() override;
 
     // === OutputProducer interface ===
@@ -77,11 +82,13 @@ private:
     // Render phase: Format IR according to templates.
     void renderDocument(const IR::Document &ir, const QString &templateBaseName);
     void renderJson(const QJsonObject &json, const QString &templateBaseName);
+
+    [[nodiscard]] QString currentDocumentName() const;
     void generateMemberListingPage(const Node *node, const IR::AllMembersIR &allMembers);
     void generateObsoleteMembersPage(const Aggregate *aggregate);
 
     // Include resolution for Inja {% include %} directives.
-    [[nodiscard]] QString resolveInclude(const QString &name) const;
+    [[nodiscard]] std::optional<QString> resolveInclude(const QString &name) const;
 
     // Filename computation (adapted from Generator)
     [[nodiscard]] QString fileBase(const Node *node) const;
@@ -92,7 +99,9 @@ private:
     FileResolver &m_fileResolver;
     QDocDatabase &m_qdb;
     QString m_format;
+    RenderFailureHandler m_reportFailure;
     std::unique_ptr<FileDocumentWriter> m_writer;
+    QStringList m_documentNames;
     std::optional<OutputContext> m_context;
     QString m_templateDir;
     QString m_fileExtension = QStringLiteral("html");

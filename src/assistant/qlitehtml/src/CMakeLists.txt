@@ -15,7 +15,7 @@ set(QLITEHTML_VERSION ${PROJECT_VERSION})
 set(QLITEHTML_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(QLITEHTML_VERSION_COMPAT ${QLITEHTML_VERSION} CACHE STRING "qlitehtml compat version number.")
 
-option(QLITEHTML_USE_SYSTEM_LITEHTML "Uses litehtml from the system if available" ON)
+option(QLITEHTML_USE_SYSTEM_LITEHTML "Uses litehtml from the system if available" OFF)
 if(QLITEHTML_USE_SYSTEM_LITEHTML)
   find_package(litehtml QUIET)
 endif()
@@ -31,6 +31,16 @@ if(NOT TARGET litehtml AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/litehtml/
     set(LITEHTML_BUILD_TESTING OFF)
 
     add_subdirectory(3rdparty/litehtml EXCLUDE_FROM_ALL)
+
+    # litehtml uses exceptions internally, so make sure they are enabled
+    # even if the parent project disables them globally
+    # TODO: Remove once litehtml enables them itself:
+    #       https://github.com/litehtml/litehtml/pull/494
+    if (MSVC)
+      target_compile_options(litehtml PRIVATE /EHsc)
+    else()
+      target_compile_options(litehtml PRIVATE -fexceptions)
+    endif()
 
     # suppress compiler warnings from litehtml
     set_target_properties(
@@ -138,12 +148,16 @@ if(TARGET litehtml)
         set(_EXCLUDE EXCLUDE_FROM_ALL)
       endif()
       set(_DEVEL_COMPONENT COMPONENT ${QLITEHTML_DEVEL_COMPONENT} ${_EXCLUDE})
-      set(_NAMELINK NAMELINK_SKIP)
-      install(TARGETS qlitehtml
-        LIBRARY
-        DESTINATION "${QLITEHTML_LIBRARY_PATH}"
-        NAMELINK_ONLY
-        ${_DEVEL_COMPONENT})
+      if(NOT APPLE)
+        set(_NAMELINK NAMELINK_SKIP)
+      endif()
+      if (_NAMELINK)
+        install(TARGETS qlitehtml
+          LIBRARY
+          DESTINATION "${QLITEHTML_LIBRARY_PATH}"
+          NAMELINK_ONLY
+          ${_DEVEL_COMPONENT})
+      endif()
       if(DEFINED QLITEHTML_HEADER_PATH)
         install(
           FILES ${PUBLIC_HEADERS}

@@ -1222,8 +1222,8 @@ void DocParser::parse(const QString &source, DocPrivate *docPrivate,
                     if (m_indexStartedParagraph)
                         skipAllSpaces();
                 } else if (*format == ATOM_FORMATTING_LINK) {
-                    // hack for C++ to support links like
-                    // \l{QString::}{count()}
+                    // Support links like \l{QString::}{count()} for C++
+                    // and \l{Item::}{children} for QML.
                     if (currentLinkAtom && currentLinkAtom->string().endsWith("::")) {
                         QString suffix =
                                 Text::subText(currentLinkAtom, m_private->m_text.lastAtom())
@@ -1792,6 +1792,8 @@ void DocParser::endSection(int, int) // (int unit, int endCmd)
     double quotes, if they wrap the string.
  */
 void DocParser::cmd_image(int cmd) {
+    const Location imageLocation = location(); // Setup before any consuming parser operation
+
     Atom::AtomType imageAtom{};
     switch (cmd) {
     case CMD_IMAGE: {
@@ -1825,11 +1827,13 @@ void DocParser::cmd_image(int cmd) {
         }
     }
 
-    if (!hasAltTextArgument && imageText.isEmpty() && Config::instance().reportMissingAltTextForImages())
-        location().report(QStringLiteral("\\%1 %2 is without a textual description, "
-                                         "QDoc will not generate an alt text for the image.")
-                                  .arg(cmdName(cmd))
-                                  .arg(imageFileName));
+    if (!hasAltTextArgument && imageText.isEmpty()
+        && Config::instance().reportMissingAltTextForImages()) {
+        imageLocation.report(
+                "\\%1 %2 is without a textual description, "
+                "QDoc will not generate an alt text for the image."_L1.arg(cmdName(cmd))
+                        .arg(imageFileName));
+    }
     appendAtom(Atom(imageAtom, imageFileName));
     appendAtom(Atom(Atom::ImageText, imageText));
 }
@@ -1910,7 +1914,8 @@ void DocParser::parseAlso()
             if (isLeftBraceAhead()) {
                 str = getArgument();
 
-                // hack for C++ to support links like \l{QString::}{count()}
+                // Support links like \l{QString::}{count()} for C++
+                // and \l{Item::}{children} for QML.
                 if (target.endsWith("::"))
                     target += str;
             } else {
@@ -1948,10 +1953,6 @@ void DocParser::parseAlso()
 }
 
 void DocParser::appendAtom(const Atom& atom) {
-    m_private->m_text << atom;
-}
-
-void DocParser::appendAtom(const LinkAtom& atom) {
     m_private->m_text << atom;
 }
 
@@ -2560,8 +2561,11 @@ QStringList DocParser::getMacroArguments(const QString &name, const Macro &macro
 QString DocParser::getOptionalArgument()
 {
     skipSpacesOrOneEndl();
-    if (m_position + 1 < m_input.size() && m_input[m_position] == '\\'
-        && m_input[m_position + 1].isLetterOrNumber()) {
+    const bool nextIsCommand = m_position + 1 < m_input.size() && m_input[m_position] == '\\'
+            && m_input[m_position + 1].isLetterOrNumber();
+    const bool nextIsComment = m_position + 2 < m_input.size() && m_input[m_position] == '/'
+            && m_input[m_position + 1] == '/' && m_input[m_position + 2] == '!';
+    if (nextIsCommand || nextIsComment) {
         return QString();
     } else {
         return getArgument();

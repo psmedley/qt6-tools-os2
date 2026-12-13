@@ -5,11 +5,85 @@
 
 #include "textutils.h"
 
+#include <QtCore/qlogging.h>
+
 #include <cmath>
+#include <functional>
+#include <utility>
 
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::Literals;
+
+#if !QDOC_TEMPLATE_LIBS_THROW
+namespace {
+
+InjaBridge::RenderContext activeRenderContext;
+
+// Makes a render's context the one qdocFatalTemplateRenderError() reports
+// while that render runs, and restores the enclosing render's context when
+// a nested render returns.
+class RenderContextScope
+{
+    Q_DISABLE_COPY_MOVE(RenderContextScope)
+
+public:
+    explicit RenderContextScope(const InjaBridge::RenderContext &context)
+        : m_previous(std::exchange(activeRenderContext, context))
+    {
+    }
+    ~RenderContextScope() { activeRenderContext = std::move(m_previous); }
+
+private:
+    InjaBridge::RenderContext m_previous;
+};
+
+} // namespace
+#endif // !QDOC_TEMPLATE_LIBS_THROW
+
+/*!
+    \brief Formats \a message with the failing render's \a context.
+*/
+QString InjaBridge::renderErrorText(const RenderContext &context, const QString &message)
+{
+    const auto name = [](const QString &value) { return value.isEmpty() ? u"<unknown>"_s : value; };
+    return u"Failed to render page '"_s + name(context.page) + u"' with template '"_s
+            + name(context.templatePath) + u"' in format '"_s + name(context.format) + u"': "_s
+            + message;
+}
+
+#if !QDOC_TEMPLATE_LIBS_THROW
+/*!
+    \internal
+    The error-reporting entry point for template library errors in a
+    no-exceptions build. The header redefines INJA_THROW and
+    JSON_THROW_USER, the error-reporting entry points of Inja and
+    nlohmann::json, to this function before including the libraries, so
+    a library error terminates the run with the diagnostic for the
+    render in progress instead of a bare abort.
+*/
+[[noreturn]] void qdocFatalTemplateRenderError(const char *what)
+{
+    qFatal("%s", qPrintable(InjaBridge::renderErrorText(activeRenderContext,
+                                                       QString::fromUtf8(what))));
+}
+#endif // !QDOC_TEMPLATE_LIBS_THROW
+
+static InjaBridge::RenderResult renderWithPolicy(const InjaBridge::RenderContext &context,
+                                                 const std::function<QString()> &render)
+{
+#if QDOC_TEMPLATE_LIBS_THROW
+    Q_UNUSED(context);
+    try {
+        return render();
+    } catch (const std::exception &e) {
+        return InjaBridge::RenderFailure{ QString::fromUtf8(e.what()) };
+    }
+#else
+    const RenderContextScope scope(context);
+    return render();
+#endif
+}
 
 static std::string escapeHtml(const std::string &input)
 {
@@ -235,12 +309,12 @@ static void registerCallbacks(inja::Environment &env, const QString &format)
     them as integers (e.g., "30" not "30.0"). Fractional values pass through
     as doubles.
 
-    \note Inja and nlohmann::json may report template or data errors. QDoc is
-    built with exceptions disabled (\c{-fno-exceptions}), so such errors are
-    treated as fatal and will terminate the process. A custom \c INJA_THROW
-    override in the header ensures that error details (including source
-    location) are logged via \c qFatal() before termination, rather than
-    calling \c std::abort() silently.
+    \note Inja and nlohmann::json may report template or data errors, such as
+    a user template accessing an IR field that a given page does not carry.
+    With exceptions, the render methods return a RenderFailure so the caller
+    can report the error and continue with later pages. Without exceptions,
+    both libraries' error-reporting entry points terminate the run with the
+    same contextual diagnostic.
 
     All render methods register template callbacks:
     \list
@@ -257,6 +331,49 @@ static void registerCallbacks(inja::Environment &env, const QString &format)
     that was previously duplicated across multiple templates.
 
     \sa QJsonObject, QJsonArray, QJsonValue
+*/
+
+/*!
+    \struct InjaBridge::RenderContext
+    \brief Identifies the render a template error belongs to.
+
+    A \c RenderContext carries the \c format, \c page, and
+    \c templatePath of one render call.
+*/
+
+/*!
+    \variable InjaBridge::RenderContext::format
+    \brief The output format being rendered.
+*/
+
+/*!
+    \variable InjaBridge::RenderContext::page
+    \brief The output file name of the page being rendered.
+*/
+
+/*!
+    \variable InjaBridge::RenderContext::templatePath
+    \brief The location the template was loaded from.
+
+    This is the absolute path of an override in the configured template
+    directory or the Qt resource path of a built-in template.
+*/
+
+/*!
+    \struct InjaBridge::RenderFailure
+    \brief Carries the error reported by the template engine.
+*/
+
+/*!
+    \variable InjaBridge::RenderFailure::message
+    \brief The error message reported by the template engine.
+*/
+
+/*!
+    \typedef InjaBridge::RenderResult
+    \brief A rendered string or a template render failure.
+
+    An empty string is a successful result.
 */
 
 /*!
@@ -335,28 +452,29 @@ nlohmann::json InjaBridge::toInjaJson(const QJsonArray &array)
     is automatically converted from QJsonObject to nlohmann::json.
 
     The Inja template string, \a templateStr, supports Jinja2 syntax. \a data is
-    the JSON data to use for rendering.
+    the JSON data to use for rendering. \a context identifies the render for
+    error reporting; see \l RenderContext.
 
-    Returns the rendered template as a QString.
+    Returns the rendered template or a render failure.
 */
-QString InjaBridge::render(const QString &templateStr, const QJsonObject &data,
-                           const QString &format)
+InjaBridge::RenderResult InjaBridge::render(const QString &templateStr, const QJsonObject &data,
+                                            const RenderContext &context)
 {
-    inja::Environment env;
-    // Replace Inja's default "##" line statement prefix, which conflicts
-    // with Markdown headings. "%!" echoes Jinja2's "%" (statement) and
-    // QDoc's "!" (documentation marker), and is inert in both HTML and
-    // Markdown.
-    env.set_line_statement("%!");
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    registerCallbacks(env, format);
-    nlohmann::json jsonData = toInjaJson(data);
-
-    std::string templateUtf8 = templateStr.toUtf8().toStdString();
-    std::string resultUtf8 = env.render(templateUtf8, jsonData);
-
-    return QString::fromUtf8(resultUtf8.c_str());
+    auto render = [&] {
+        inja::Environment env;
+        // Replace Inja's default "##" line statement prefix, which conflicts
+        // with Markdown headings. "%!" echoes Jinja2's "%" (statement) and
+        // QDoc's "!" (documentation marker), and is inert in both HTML and
+        // Markdown.
+        env.set_line_statement("%!");
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        registerCallbacks(env, context.format);
+        nlohmann::json jsonData = toInjaJson(data);
+        std::string templateUtf8 = templateStr.toUtf8().toStdString();
+        return QString::fromUtf8(env.render(templateUtf8, jsonData).c_str());
+    };
+    return renderWithPolicy(context, render);
 }
 
 /*!
@@ -366,40 +484,41 @@ QString InjaBridge::render(const QString &templateStr, const QJsonObject &data,
     This overload configures the Inja environment with a custom include
     callback so that templates can use \c{{% include "name" %}} directives.
     The \a includeCallback receives the include name and returns the partial's
-    content as a QString. If the callback returns an empty string, the include
-    is treated as missing and a fatal error is raised.
+    content. An empty string is a valid partial; no value means the include
+    wasn't found and reports a render failure.
 
     This enables Inja's include mechanism to work with Qt's resource system,
     where \c{std::ifstream} cannot open \c{:/} paths.
 
-    Returns the rendered template as a QString.
+    \a context identifies the render for error reporting; see \l RenderContext.
+
+    Returns the rendered template or a render failure.
 */
-QString InjaBridge::render(const QString &templateStr, const QJsonObject &data,
-                           const IncludeCallback &includeCallback,
-                           const QString &format)
+InjaBridge::RenderResult InjaBridge::render(const QString &templateStr, const QJsonObject &data,
+                                            const IncludeCallback &includeCallback,
+                                            const RenderContext &context)
 {
-    inja::Environment env;
-    env.set_line_statement("%!");
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    registerCallbacks(env, format);
-    env.set_search_included_templates_in_files(false);
-    env.set_include_callback(
-            [&includeCallback, &env](const std::filesystem::path & /*path*/,
-                                     const std::string &name) -> inja::Template {
-                QString content = includeCallback(QString::fromStdString(name));
-                if (content.isEmpty()) {
-                    INJA_THROW(
-                            inja::FileError("include not found: '" + name + "'"));
-                }
-                return env.parse(content.toUtf8().toStdString());
-            });
+    auto render = [&] {
+        inja::Environment env;
+        env.set_line_statement("%!");
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        registerCallbacks(env, context.format);
+        env.set_search_included_templates_in_files(false);
+        env.set_include_callback(
+                [&includeCallback, &env](const std::filesystem::path & /*path*/,
+                                         const std::string &name) -> inja::Template {
+                    const auto content = includeCallback(QString::fromStdString(name));
+                    if (!content)
+                        INJA_THROW(inja::FileError("include not found: '" + name + "'"));
+                    return env.parse(content->toUtf8().toStdString());
+                });
 
-    nlohmann::json jsonData = toInjaJson(data);
-    std::string templateUtf8 = templateStr.toUtf8().toStdString();
-    std::string resultUtf8 = env.render(templateUtf8, jsonData);
-
-    return QString::fromUtf8(resultUtf8.c_str());
+        nlohmann::json jsonData = toInjaJson(data);
+        std::string templateUtf8 = templateStr.toUtf8().toStdString();
+        return QString::fromUtf8(env.render(templateUtf8, jsonData).c_str());
+    };
+    return renderWithPolicy(context, render);
 }
 
 /*!
@@ -409,23 +528,25 @@ QString InjaBridge::render(const QString &templateStr, const QJsonObject &data,
     which holds the absolute path to the template file. The file should use
     Inja/Jinja2 syntax.  \a data is the JSON data to use for rendering.
 
-    Returns the rendered template as a QString.
+    \a context identifies the render for error reporting; see \l RenderContext.
+
+    Returns the rendered template or a render failure.
 */
-QString InjaBridge::renderFile(const QString &templatePath, const QJsonObject &data,
-                               const QString &format)
+InjaBridge::RenderResult InjaBridge::renderFile(const QString &templatePath,
+                                                const QJsonObject &data,
+                                                const RenderContext &context)
 {
-    inja::Environment env;
-    env.set_line_statement("%!");
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    registerCallbacks(env, format);
-    nlohmann::json jsonData = toInjaJson(data);
-
-    std::string pathUtf8 = templatePath.toUtf8().toStdString();
-    std::string resultUtf8 = env.render_file(pathUtf8, jsonData);
-
-    return QString::fromUtf8(resultUtf8.c_str());
+    auto render = [&] {
+        inja::Environment env;
+        env.set_line_statement("%!");
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        registerCallbacks(env, context.format);
+        nlohmann::json jsonData = toInjaJson(data);
+        std::string pathUtf8 = templatePath.toUtf8().toStdString();
+        return QString::fromUtf8(env.render_file(pathUtf8, jsonData).c_str());
+    };
+    return renderWithPolicy(context, render);
 }
 
 QT_END_NAMESPACE
-

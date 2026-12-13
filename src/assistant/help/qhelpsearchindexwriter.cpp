@@ -1,6 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:significant reason:default
+// Qt-Security score:critical reason:data-parser
 
 #include "qhelpsearchindexwriter_p.h"
 #include "qhelp_global.h"
@@ -53,7 +53,6 @@ public:
 private:
     void init(bool reindex);
     bool hasDB();
-    void clearLegacyIndex();
 
     const QString m_dbDir;
     QString m_uniqueId;
@@ -70,7 +69,6 @@ private:
 Writer::Writer(const QString &path)
     : m_dbDir(path)
 {
-    clearLegacyIndex();
     QDir().mkpath(m_dbDir);
     m_uniqueId = QHelpGlobal::uniquifyConnectionName("QHelpWriter"_L1, this);
     m_db = QSqlDatabase::addDatabase("QSQLITE"_L1, m_uniqueId);
@@ -116,22 +114,6 @@ bool Writer::hasDB()
     query.prepare("SELECT id FROM info LIMIT 1"_L1);
     query.exec();
     return query.next();
-}
-
-void Writer::clearLegacyIndex()
-{
-    // Clear old legacy clucene index.
-    // More important in case of Creator, since
-    // the index folder is common for all Creator versions
-    QDir dir(m_dbDir);
-    if (!dir.exists())
-        return;
-
-    const QStringList &list = dir.entryList(QDir::Files | QDir::Hidden);
-    if (!list.contains(QLatin1StringView(FTS_DB_NAME))) {
-        for (const QString &item : list)
-            dir.remove(item);
-    }
 }
 
 void Writer::init(bool reindex)
@@ -364,8 +346,15 @@ void QHelpSearchIndexWriter::run()
 
     Writer writer(indexPath);
 
-    while (!writer.tryInit(reindex))
+    while (!writer.tryInit(reindex)) {
+        lock.relock();
+        if (m_cancel) {
+            emit indexingFinished();
+            return;
+        }
+        lock.unlock();
         sleep(1);
+    }
 
     const QStringList &registeredDocs = engine.registeredDocumentations();
     QMap<QString, QDateTime> indexMap = readIndexMap(engine);
@@ -439,30 +428,18 @@ void QHelpSearchIndexWriter::run()
         for (const QStringList &attributes : attributeSets) {
             const QString &attributesString = attributes.join(u'|');
 
-            const auto htmlFiles = reader.filesData(attributes, "html"_L1);
-            const auto htmFiles = reader.filesData(attributes, "htm"_L1);
-            const auto txtFiles = reader.filesData(attributes, "txt"_L1);
-
-            auto files = htmlFiles;
-            files.unite(htmFiles);
-            files.unite(txtFiles);
-
-            for (auto it = files.cbegin(), end = files.cend(); it != end ; ++it) {
+            bool canceled = false;
+            reader.filesData(attributes, {"html"_L1, "htm"_L1, "txt"_L1},
+                             [&](const QString &file, const QByteArray &data) {
                 lock.relock();
                 if (m_cancel) {
-                    // store what we have done so far
-                    writeIndexMap(&engine, indexMap);
-                    writer.endTransaction();
-                    emit indexingFinished();
-                    return;
+                    canceled = true;
+                    return false;
                 }
                 lock.unlock();
 
-                const QString &file = it.key();
-                const QByteArray &data = it.value();
-
                 if (data.isEmpty())
-                    continue;
+                    return true;
 
                 QUrl url;
                 url.setScheme("qthelp"_L1);
@@ -475,7 +452,7 @@ void QHelpSearchIndexWriter::run()
                 const QString &fullFileName = url.toString();
                 if (!fullFileName.endsWith(".html"_L1) && !fullFileName.endsWith(".htm"_L1)
                     && !fullFileName.endsWith(".txt"_L1)) {
-                    continue;
+                    return true;
                 }
 
                 QTextStream s(data);
@@ -485,24 +462,35 @@ void QHelpSearchIndexWriter::run()
 
                 const QString &text = s.readAll();
                 if (text.isEmpty())
-                    continue;
+                    return true;
 
                 QString title;
                 QString contents;
                 if (fullFileName.endsWith(".txt"_L1)) {
                     title = fullFileName.mid(fullFileName.lastIndexOf(u'/') + 1);
                     contents = text.toHtmlEscaped();
-#if QT_CONFIG(fullqthelp)
                 } else {
+#if QT_CONFIG(fullqthelp) && QT_CONFIG(texthtmlparser)
                     QTextDocument doc;
                     doc.setHtml(text);
 
                     title = doc.metaInformation(QTextDocument::DocumentTitle).toHtmlEscaped();
                     contents = doc.toPlainText().toHtmlEscaped();
+#else
+                    return true;
 #endif
                 }
 
                 writer.insertDoc(namespaceName, attributesString, fullFileName, title, contents);
+                return true;
+            });
+
+            if (canceled) {
+                // store what we have done so far
+                writeIndexMap(&engine, indexMap);
+                writer.endTransaction();
+                emit indexingFinished();
+                return;
             }
         }
         writer.flush();

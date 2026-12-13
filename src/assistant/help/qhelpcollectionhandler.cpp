@@ -1,6 +1,6 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:significant reason:default
+// Qt-Security score:critical reason:data-parser
 
 #include "qhelpcollectionhandler_p.h"
 #include "qhelp_global.h"
@@ -11,6 +11,7 @@
 #include <QtCore/qdatastream.h>
 #include <QtCore/qdatetime.h>
 #include <QtCore/qdir.h>
+#include <QtCore/qfile.h>
 #include <QtCore/qfileinfo.h>
 #include <QtCore/qset.h>
 #include <QtCore/qtimer.h>
@@ -21,10 +22,22 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
+#include <optional>
 
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
+
+// Stored as PRAGMA user_version. Increase when the format of the collection
+// file changes in an incompatible way. Collection files without a version
+// (0) were created before the version was introduced.
+static constexpr int CollectionSchemaVersion = 1;
+
+static QString writeSchemaVersionStatement()
+{
+    return "PRAGMA user_version = "_L1 + QString::number(CollectionSchemaVersion);
+}
 
 class Transaction
 {
@@ -45,19 +58,38 @@ public:
             m_db.rollback();
     }
 
-    void commit()
+    [[nodiscard]] bool commit()
     {
         if (!m_inTransaction)
-            return;
+            return true;
 
-        m_db.commit();
+        // On failure, the transaction stays open and is rolled back in the destructor.
+        if (!m_db.commit())
+            return false;
+
         m_inTransaction = false;
+        return true;
     }
 
 private:
     QSqlDatabase m_db;
     bool m_inTransaction;
 };
+
+// Reads the highest id stored in the given column. The ids of the rows inserted afterwards
+// are bound explicitly, starting with the returned id + 1. Returns std::nullopt if the ids
+// of count such rows wouldn't fit into qint64.
+static std::optional<qint64> readMaxId(QSqlQuery *query, const QString &tableName,
+                                       const QString &columnName, int count)
+{
+    if (!query->exec("SELECT MAX(%1) FROM %2"_L1.arg(columnName, tableName)) || !query->next())
+        return {};
+
+    const qint64 maxId = query->value(0).toLongLong();
+    if (maxId > std::numeric_limits<qint64>::max() - count)
+        return {};
+    return maxId;
+}
 
 QHelpCollectionHandler::QHelpCollectionHandler(const QString &collectionFile, QObject *parent)
     : QObject(parent)
@@ -82,6 +114,16 @@ bool QHelpCollectionHandler::isDBOpened() const
     return false;
 }
 
+bool QHelpCollectionHandler::isDBWritable()
+{
+    if (!isDBOpened())
+        return false;
+    if (!m_readOnly)
+        return true;
+    emit error(tr("The collection file \"%1\" is opened in read-only mode.").arg(m_collectionFile));
+    return false;
+}
+
 void QHelpCollectionHandler::closeDB()
 {
     if (!m_query)
@@ -97,6 +139,21 @@ bool QHelpCollectionHandler::openCollectionFile()
     if (m_query)
         return true;
 
+    if (m_readOnly) {
+        // A missing or empty file has no tables, as these are only created in
+        // fully writable mode. Either way the collection is unusable, so report
+        // it here with a clearer message than the failures further below.
+        const QFileInfo fi(m_collectionFile);
+        if (!fi.exists()) {
+            emit error(tr("The collection file \"%1\" does not exist.").arg(m_collectionFile));
+            return false;
+        }
+        if (fi.size() == 0) {
+            emit error(tr("The collection file \"%1\" is empty.").arg(m_collectionFile));
+            return false;
+        }
+    }
+
     m_connectionName = QHelpGlobal::uniquifyConnectionName("QHelpCollectionHandler"_L1, this);
     {
         QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE"_L1, m_connectionName);
@@ -106,6 +163,8 @@ bool QHelpCollectionHandler::openCollectionFile()
             return false;
         }
 
+        if (m_readOnly)
+            db.setConnectOptions("QSQLITE_OPEN_READONLY"_L1);
         db.setDatabaseName(collectionFile());
         if (db.open())
             m_query.reset(new QSqlQuery(db));
@@ -117,8 +176,43 @@ bool QHelpCollectionHandler::openCollectionFile()
         }
     }
 
-    if (m_readOnly)
+    if (!m_query->exec("PRAGMA user_version"_L1) || !m_query->next()) {
+        closeDB();
+        emit error(tr("Cannot read the version of collection file %1.").arg(collectionFile()));
+        return false;
+    }
+
+    const int schemaVersion = m_query->value(0).toInt();
+    if (schemaVersion > CollectionSchemaVersion) {
+        closeDB();
+        emit error(tr("The collection file \"%1\" was created by a newer version of Qt Help.")
+                   .arg(m_collectionFile));
+        return false;
+    }
+
+    if (m_readOnly) {
+        // Nothing is created in read-only mode, so the tables every collection
+        // file has must already exist. Older collection files lack the index
+        // tables, which are only added in fully writable mode.
+        const QStringList tables = {
+            "NamespaceTable"_L1,
+            "FolderTable"_L1,
+            "FilterAttributeTable"_L1,
+            "FilterNameTable"_L1,
+            "FilterTable"_L1,
+            "SettingsTable"_L1
+        };
+        const QString queryString = "SELECT COUNT(*) FROM sqlite_master WHERE TYPE=\'table\' "
+                                    "AND (Name=\'"_L1 + tables.join("\' OR Name=\'"_L1) + "\')"_L1;
+        if (!m_query->exec(queryString) || !m_query->next()
+                || m_query->value(0).toInt() != tables.size()) {
+            closeDB();
+            emit error(tr("The collection file \"%1\" is not a valid help collection file.")
+                       .arg(m_collectionFile));
+            return false;
+        }
         return true;
+    }
 
     m_query->exec("PRAGMA synchronous=OFF"_L1);
     m_query->exec("PRAGMA cache_size=3000"_L1);
@@ -173,6 +267,12 @@ bool QHelpCollectionHandler::openCollectionFile()
         indexAndNamespaceFilterTablesMissing = tablesExist;
     }
 
+    if (schemaVersion < CollectionSchemaVersion
+            && !m_query->exec(writeSchemaVersionStatement())) {
+        emit error(tr("Cannot write the version of collection file %1.").arg(collectionFile()));
+        return false;
+    }
+
     const FileInfoList &docList = registeredDocumentations();
     if (indexAndNamespaceFilterTablesMissing) {
         for (const QHelpCollectionHandler::FileInfo &info : docList) {
@@ -188,10 +288,10 @@ bool QHelpCollectionHandler::openCollectionFile()
     m_query->exec("SELECT NamespaceId, FolderId, FilePath, Size, TimeStamp FROM TimeStampTable"_L1);
     while (m_query->next()) {
         TimeStamp timeStamp;
-        timeStamp.namespaceId = m_query->value(0).toInt();
-        timeStamp.folderId    = m_query->value(1).toInt();
+        timeStamp.namespaceId = m_query->value(0).toLongLong();
+        timeStamp.folderId    = m_query->value(1).toLongLong();
         timeStamp.fileName    = m_query->value(2).toString();
-        timeStamp.size        = m_query->value(3).toInt();
+        timeStamp.size        = m_query->value(3).toLongLong();
         timeStamp.timeStamp   = m_query->value(4).toDateTime();
         timeStamps.append(timeStamp);
     }
@@ -211,7 +311,10 @@ bool QHelpCollectionHandler::openCollectionFile()
             return false;
         }
     }
-    transaction.commit();
+    if (!transaction.commit()) {
+        emit error(tr("Cannot unregister index tables in file %1.").arg(collectionFile()));
+        return false;
+    }
 
     for (const QHelpCollectionHandler::FileInfo &info : docList) {
         if (!hasTimeStampInfo(info.namespaceName)
@@ -323,70 +426,89 @@ bool QHelpCollectionHandler::copyCollectionFile(const QString &fileName)
         return false;
     }
 
-    QSqlQuery copyQuery(db);
-    copyQuery.exec("PRAGMA synchronous=OFF"_L1);
-    copyQuery.exec("PRAGMA cache_size=3000"_L1);
+    const auto copyTables = [&] {
+        QSqlQuery copyQuery(db);
+        copyQuery.exec("PRAGMA synchronous=OFF"_L1);
+        copyQuery.exec("PRAGMA cache_size=3000"_L1);
 
-    if (!createTables(&copyQuery) || !recreateIndexAndNamespaceFilterTables(&copyQuery)) {
+        Transaction transaction(connectionName);
+
+        if (!createTables(&copyQuery) || !recreateIndexAndNamespaceFilterTables(&copyQuery)
+                || !copyQuery.exec(writeSchemaVersionStatement())) {
+            return false;
+        }
+
+        const QString &oldBaseDir = QFileInfo(collectionFile()).absolutePath();
+        const QFileInfo newColFi(colFile);
+        m_query->exec("SELECT Name, FilePath FROM NamespaceTable"_L1);
+        while (m_query->next()) {
+            copyQuery.prepare("INSERT INTO NamespaceTable VALUES(NULL, ?, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toString());
+            QString oldFilePath = m_query->value(1).toString();
+            if (!QDir::isAbsolutePath(oldFilePath))
+                oldFilePath = oldBaseDir + u'/' + oldFilePath;
+            copyQuery.bindValue(1, newColFi.absoluteDir().relativeFilePath(oldFilePath));
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        m_query->exec("SELECT NamespaceId, Name FROM FolderTable"_L1);
+        while (m_query->next()) {
+            copyQuery.prepare("INSERT INTO FolderTable VALUES(NULL, ?, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toString());
+            copyQuery.bindValue(1, m_query->value(1).toString());
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        m_query->exec("SELECT Name FROM FilterAttributeTable"_L1);
+        while (m_query->next()) {
+            copyQuery.prepare("INSERT INTO FilterAttributeTable VALUES(NULL, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toString());
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        m_query->exec("SELECT Name FROM FilterNameTable"_L1);
+        while (m_query->next()) {
+            copyQuery.prepare("INSERT INTO FilterNameTable VALUES(NULL, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toString());
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        m_query->exec("SELECT NameId, FilterAttributeId FROM FilterTable"_L1);
+        while (m_query->next()) {
+            copyQuery.prepare("INSERT INTO FilterTable VALUES(?, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toLongLong());
+            copyQuery.bindValue(1, m_query->value(1).toLongLong());
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        m_query->exec("SELECT Key, Value FROM SettingsTable"_L1);
+        while (m_query->next()) {
+            if (m_query->value(0).toString() == "FTS5IndexedNamespaces"_L1)
+                continue;
+            copyQuery.prepare("INSERT INTO SettingsTable VALUES(?, ?)"_L1);
+            copyQuery.bindValue(0, m_query->value(0).toString());
+            copyQuery.bindValue(1, m_query->value(1));
+            if (!copyQuery.exec())
+                return false;
+        }
+
+        return transaction.commit();
+    };
+
+    const bool copied = copyTables();
+    db.close();
+    db = QSqlDatabase();
+    QSqlDatabase::removeDatabase(connectionName);
+    if (!copied) {
+        QFile::remove(colFile);
         emit error(tr("Cannot copy collection file: %1").arg(colFile));
         return false;
     }
-
-    const QString &oldBaseDir = QFileInfo(collectionFile()).absolutePath();
-    const QFileInfo newColFi(colFile);
-    m_query->exec("SELECT Name, FilePath FROM NamespaceTable"_L1);
-    while (m_query->next()) {
-        copyQuery.prepare("INSERT INTO NamespaceTable VALUES(NULL, ?, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toString());
-        QString oldFilePath = m_query->value(1).toString();
-        if (!QDir::isAbsolutePath(oldFilePath))
-            oldFilePath = oldBaseDir + u'/' + oldFilePath;
-        copyQuery.bindValue(1, newColFi.absoluteDir().relativeFilePath(oldFilePath));
-        copyQuery.exec();
-    }
-
-    m_query->exec("SELECT NamespaceId, Name FROM FolderTable"_L1);
-    while (m_query->next()) {
-        copyQuery.prepare("INSERT INTO FolderTable VALUES(NULL, ?, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toString());
-        copyQuery.bindValue(1, m_query->value(1).toString());
-        copyQuery.exec();
-    }
-
-    m_query->exec("SELECT Name FROM FilterAttributeTable"_L1);
-    while (m_query->next()) {
-        copyQuery.prepare("INSERT INTO FilterAttributeTable VALUES(NULL, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toString());
-        copyQuery.exec();
-    }
-
-    m_query->exec("SELECT Name FROM FilterNameTable"_L1);
-    while (m_query->next()) {
-        copyQuery.prepare("INSERT INTO FilterNameTable VALUES(NULL, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toString());
-        copyQuery.exec();
-    }
-
-    m_query->exec("SELECT NameId, FilterAttributeId FROM FilterTable"_L1);
-    while (m_query->next()) {
-        copyQuery.prepare("INSERT INTO FilterTable VALUES(?, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toInt());
-        copyQuery.bindValue(1, m_query->value(1).toInt());
-        copyQuery.exec();
-    }
-
-    m_query->exec("SELECT Key, Value FROM SettingsTable"_L1);
-    while (m_query->next()) {
-        if (m_query->value(0).toString() == "FTS5IndexedNamespaces"_L1)
-            continue;
-        copyQuery.prepare("INSERT INTO SettingsTable VALUES(?, ?)"_L1);
-        copyQuery.bindValue(0, m_query->value(0).toString());
-        copyQuery.bindValue(1, m_query->value(1));
-        copyQuery.exec();
-    }
-
-    copyQuery.clear();
-    QSqlDatabase::removeDatabase(connectionName);
     return true;
 }
 
@@ -624,7 +746,7 @@ QHelpFilterData QHelpCollectionHandler::filterData(const QString &filterName) co
 bool QHelpCollectionHandler::setFilterData(const QString &filterName,
                                            const QHelpFilterData &filterData)
 {
-    if (!removeFilter(filterName))
+    if (!isDBWritable() || !removeFilter(filterName))
         return false;
 
     m_query->prepare("INSERT INTO Filter VALUES (NULL, ?)"_L1);
@@ -632,7 +754,7 @@ bool QHelpCollectionHandler::setFilterData(const QString &filterName,
     if (!m_query->exec())
         return false;
 
-    const int filterId = m_query->lastInsertId().toInt();
+    const qint64 filterId = m_query->lastInsertId().toLongLong();
 
     QVariantList componentList;
     QVariantList versionList;
@@ -668,6 +790,9 @@ bool QHelpCollectionHandler::setFilterData(const QString &filterName,
 
 bool QHelpCollectionHandler::removeFilter(const QString &filterName)
 {
+    if (!isDBWritable())
+        return false;
+
     m_query->prepare("SELECT FilterId FROM Filter WHERE Name = ?"_L1);
     m_query->bindValue(0, filterName);
     if (!m_query->exec())
@@ -676,7 +801,7 @@ bool QHelpCollectionHandler::removeFilter(const QString &filterName)
     if (!m_query->next())
         return true; // no filter in DB
 
-    const int filterId = m_query->value(0).toInt();
+    const qint64 filterId = m_query->value(0).toLongLong();
 
     m_query->prepare("DELETE FROM Filter WHERE Filter.Name = ?"_L1);
     m_query->bindValue(0, filterName);
@@ -698,67 +823,74 @@ bool QHelpCollectionHandler::removeFilter(const QString &filterName)
 
 bool QHelpCollectionHandler::removeCustomFilter(const QString &filterName)
 {
-    if (!isDBOpened() || filterName.isEmpty())
+    if (!isDBWritable() || filterName.isEmpty())
         return false;
 
-    int filterNameId = -1;
+    qint64 filterNameId = -1;
     m_query->prepare("SELECT Id FROM FilterNameTable WHERE Name=?"_L1);
     m_query->bindValue(0, filterName);
     m_query->exec();
     if (m_query->next())
-        filterNameId = m_query->value(0).toInt();
+        filterNameId = m_query->value(0).toLongLong();
 
     if (filterNameId < 0) {
         emit error(tr("Unknown filter \"%1\".").arg(filterName));
         return false;
     }
 
+    Transaction transaction(m_connectionName);
+
     m_query->prepare("DELETE FROM FilterTable WHERE NameId=?"_L1);
     m_query->bindValue(0, filterNameId);
-    m_query->exec();
+    if (!m_query->exec())
+        return false;
 
     m_query->prepare("DELETE FROM FilterNameTable WHERE Id=?"_L1);
     m_query->bindValue(0, filterNameId);
-    m_query->exec();
+    if (!m_query->exec())
+        return false;
 
-    return true;
+    return transaction.commit();
 }
 
 bool QHelpCollectionHandler::addCustomFilter(const QString &filterName,
                                              const QStringList &attributes)
 {
-    if (!isDBOpened() || filterName.isEmpty())
+    if (!isDBWritable() || filterName.isEmpty())
         return false;
 
-    int nameId = -1;
+    qint64 nameId = -1;
     m_query->prepare("SELECT Id FROM FilterNameTable WHERE Name=?"_L1);
     m_query->bindValue(0, filterName);
     m_query->exec();
     if (m_query->next())
-        nameId = m_query->value(0).toInt();
+        nameId = m_query->value(0).toLongLong();
 
     m_query->exec("SELECT Id, Name FROM FilterAttributeTable"_L1);
     QStringList idsToInsert = attributes;
-    QMap<QString, int> attributeMap;
+    QMap<QString, qint64> attributeMap;
     while (m_query->next()) {
         // all old attributes
         const QString attributeName = m_query->value(1).toString();
-        attributeMap.insert(attributeName, m_query->value(0).toInt());
+        attributeMap.insert(attributeName, m_query->value(0).toLongLong());
         idsToInsert.removeAll(attributeName);
     }
+
+    Transaction transaction(m_connectionName);
 
     for (const QString &id : std::as_const(idsToInsert)) {
         m_query->prepare("INSERT INTO FilterAttributeTable VALUES(NULL, ?)"_L1);
         m_query->bindValue(0, id);
-        m_query->exec();
-        attributeMap.insert(id, m_query->lastInsertId().toInt());
+        if (!m_query->exec())
+            return false;
+        attributeMap.insert(id, m_query->lastInsertId().toLongLong());
     }
 
     if (nameId < 0) {
         m_query->prepare("INSERT INTO FilterNameTable VALUES(NULL, ?)"_L1);
         m_query->bindValue(0, filterName);
         if (m_query->exec())
-            nameId = m_query->lastInsertId().toInt();
+            nameId = m_query->lastInsertId().toLongLong();
     }
 
     if (nameId < 0) {
@@ -768,7 +900,8 @@ bool QHelpCollectionHandler::addCustomFilter(const QString &filterName,
 
     m_query->prepare("DELETE FROM FilterTable WHERE NameId=?"_L1);
     m_query->bindValue(0, nameId);
-    m_query->exec();
+    if (!m_query->exec())
+        return false;
 
     for (const QString &att : attributes) {
         m_query->prepare("INSERT INTO FilterTable VALUES(?, ?)"_L1);
@@ -777,7 +910,7 @@ bool QHelpCollectionHandler::addCustomFilter(const QString &filterName,
         if (!m_query->exec())
             return false;
     }
-    return true;
+    return transaction.commit();
 }
 
 QHelpCollectionHandler::FileInfo QHelpCollectionHandler::registeredDocumentation(
@@ -840,7 +973,7 @@ QHelpCollectionHandler::FileInfoList QHelpCollectionHandler::registeredDocumenta
 
 bool QHelpCollectionHandler::registerDocumentation(const QString &fileName)
 {
-    if (!isDBOpened())
+    if (!isDBWritable())
         return false;
 
     QHelpDBReader reader(fileName, QHelpGlobal::uniquifyConnectionName(
@@ -856,11 +989,23 @@ bool QHelpCollectionHandler::registerDocumentation(const QString &fileName)
         return false;
     }
 
-    const int nsId = registerNamespace(ns, fileName);
+    // A file holds exactly one namespace. A registration of the same file under
+    // a different namespace is stale (e.g. the file was regenerated for another
+    // version), so drop it. Files at other paths are never affected.
+    const QString absFileName = QFileInfo(fileName).absoluteFilePath();
+    const auto &registered = registeredDocumentations();
+    for (const FileInfo &info : registered) {
+        if (info.namespaceName != ns && absoluteDocPath(info.fileName) == absFileName)
+            unregisterDocumentation(info.namespaceName);
+    }
+
+    Transaction transaction(m_connectionName);
+
+    const qint64 nsId = registerNamespace(ns, fileName);
     if (nsId < 1)
         return false;
 
-    const int vfId = registerVirtualFolder(reader.virtualFolder(), nsId);
+    const qint64 vfId = registerVirtualFolder(reader.virtualFolder(), nsId);
     if (vfId < 1)
         return false;
 
@@ -873,12 +1018,12 @@ bool QHelpCollectionHandler::registerDocumentation(const QString &fileName)
     if (!registerIndexTable(reader.indexTable(), nsId, vfId, registeredDocumentation(ns).fileName))
         return false;
 
-    return true;
+    return transaction.commit();
 }
 
 bool QHelpCollectionHandler::unregisterDocumentation(const QString &namespaceName)
 {
-    if (!isDBOpened())
+    if (!isDBWritable())
         return false;
 
     m_query->prepare("SELECT Id FROM NamespaceTable WHERE Name = ?"_L1);
@@ -890,12 +1035,7 @@ bool QHelpCollectionHandler::unregisterDocumentation(const QString &namespaceNam
         return false;
     }
 
-    const int nsId = m_query->value(0).toInt();
-
-    m_query->prepare("DELETE FROM NamespaceTable WHERE Id = ?"_L1);
-    m_query->bindValue(0, nsId);
-    if (!m_query->exec())
-        return false;
+    const qint64 nsId = m_query->value(0).toLongLong();
 
     m_query->prepare("SELECT Id FROM FolderTable WHERE NamespaceId = ?"_L1);
     m_query->bindValue(0, nsId);
@@ -906,7 +1046,9 @@ bool QHelpCollectionHandler::unregisterDocumentation(const QString &namespaceNam
         return false;
     }
 
-    const int vfId = m_query->value(0).toInt();
+    const qint64 vfId = m_query->value(0).toLongLong();
+
+    Transaction transaction(m_connectionName);
 
     m_query->prepare("DELETE FROM NamespaceTable WHERE Id = ?"_L1);
     m_query->bindValue(0, nsId);
@@ -918,7 +1060,7 @@ bool QHelpCollectionHandler::unregisterDocumentation(const QString &namespaceNam
     if (!m_query->exec())
         return false;
 
-    if (!unregisterIndexTable(nsId, vfId))
+    if (!unregisterIndexTable(nsId, vfId) || !transaction.commit())
         return false;
 
     scheduleVacuum();
@@ -1136,14 +1278,24 @@ QString QHelpCollectionHandler::namespaceForFile(const QUrl &url,
 
     const QString originalVersion = namespaceVersion(fileInfo.namespaceName);
 
+    // Otherwise, fall back to the highest available version, with ties broken by name,
+    // so that the result doesn't depend on the order of rows in the collection file.
+    QString fallbackNamespace;
+    QVersionNumber fallbackVersion;
     for (const QString &ns : std::as_const(namespaceList)) {
         const QString nsVersion = namespaceVersion(ns);
         if (originalVersion == nsVersion)
             return ns;
-    }
 
-    // TODO: still, we may like to return the ns for the highest available version
-    return namespaceList.first();
+        const QVersionNumber version = QVersionNumber::fromString(nsVersion);
+        const int compare = QVersionNumber::compare(version, fallbackVersion);
+        if (fallbackNamespace.isEmpty() || compare > 0
+            || (compare == 0 && ns < fallbackNamespace)) {
+            fallbackNamespace = ns;
+            fallbackVersion = version;
+        }
+    }
+    return fallbackNamespace;
 }
 
 QString QHelpCollectionHandler::namespaceForFile(const QUrl &url,
@@ -1191,14 +1343,24 @@ QString QHelpCollectionHandler::namespaceForFile(const QUrl &url,
 
     const QString originalVersion = namespaceVersion(fileInfo.namespaceName);
 
+    // Otherwise, fall back to the highest available version, with ties broken by name,
+    // so that the result doesn't depend on the order of rows in the collection file.
+    QString fallbackNamespace;
+    QVersionNumber fallbackVersion;
     for (const QString &ns : std::as_const(namespaceList)) {
         const QString nsVersion = namespaceVersion(ns);
         if (originalVersion == nsVersion)
             return ns;
-    }
 
-    // TODO: still, we may like to return the ns for the highest available version
-    return namespaceList.first();
+        const QVersionNumber version = QVersionNumber::fromString(nsVersion);
+        const int compare = QVersionNumber::compare(version, fallbackVersion);
+        if (fallbackNamespace.isEmpty() || compare > 0
+            || (compare == 0 && ns < fallbackNamespace)) {
+            fallbackNamespace = ns;
+            fallbackVersion = version;
+        }
+    }
+    return fallbackNamespace;
 }
 
 QStringList QHelpCollectionHandler::files(const QString &namespaceName,
@@ -1543,7 +1705,7 @@ QList<QHelpCollectionHandler::ContentsData> QHelpCollectionHandler::contentsForF
 
 bool QHelpCollectionHandler::removeCustomValue(const QString &key)
 {
-    if (!isDBOpened())
+    if (!isDBWritable())
         return false;
 
     m_query->prepare("DELETE FROM SettingsTable WHERE Key=?"_L1);
@@ -1578,7 +1740,7 @@ QVariant QHelpCollectionHandler::customValue(const QString &key,
 bool QHelpCollectionHandler::setCustomValue(const QString &key,
                                             const QVariant &value)
 {
-    if (!isDBOpened())
+    if (!isDBWritable())
         return false;
 
     m_query->prepare("SELECT Value FROM SettingsTable WHERE Key=?"_L1);
@@ -1597,7 +1759,7 @@ bool QHelpCollectionHandler::setCustomValue(const QString &key,
 }
 
 bool QHelpCollectionHandler::registerFilterAttributes(const QList<QStringList> &attributeSets,
-                                                      int nsId)
+                                                      qint64 nsId)
 {
     if (!isDBOpened())
         return false;
@@ -1620,7 +1782,7 @@ bool QHelpCollectionHandler::registerFilterAttributes(const QList<QStringList> &
 }
 
 bool QHelpCollectionHandler::registerFileAttributeSets(const QList<QStringList> &attributeSets,
-                                                       int nsId)
+                                                       qint64 nsId)
 {
     if (!isDBOpened())
         return false;
@@ -1632,12 +1794,13 @@ bool QHelpCollectionHandler::registerFileAttributeSets(const QList<QStringList> 
     QVariantList attributeSetIds;
     QVariantList filterAttributeIds;
 
-    if (!m_query->exec("SELECT MAX(FilterAttributeSetId) FROM FileAttributeSetTable"_L1)
-        || !m_query->next()) {
+    const std::optional<qint64> maxAttributeSetId
+            = readMaxId(m_query.get(), "FileAttributeSetTable"_L1, "FilterAttributeSetId"_L1,
+                        attributeSets.size());
+    if (!maxAttributeSetId)
         return false;
-    }
 
-    int attributeSetId = m_query->value(0).toInt();
+    qint64 attributeSetId = *maxAttributeSetId;
 
     for (const QStringList &attributeSet : attributeSets) {
         ++attributeSetId;
@@ -1651,7 +1814,7 @@ bool QHelpCollectionHandler::registerFileAttributeSets(const QList<QStringList> 
 
             nsIds.append(nsId);
             attributeSetIds.append(attributeSetId);
-            filterAttributeIds.append(m_query->value(0).toInt());
+            filterAttributeIds.append(m_query->value(0).toLongLong());
         }
     }
 
@@ -1716,10 +1879,10 @@ QList<QStringList> QHelpCollectionHandler::filterAttributeSets(const QString &na
         "ORDER BY FileAttributeSetTable.FilterAttributeSetId"_L1);
     m_query->bindValue(0, namespaceName);
     m_query->exec();
-    int oldId = -1;
+    qint64 oldId = -1;
     QList<QStringList> result;
     while (m_query->next()) {
-        const int id = m_query->value(0).toInt();
+        const qint64 id = m_query->value(0).toLongLong();
         if (id != oldId) {
             result.append(QStringList());
             oldId = id;
@@ -1754,7 +1917,7 @@ QString QHelpCollectionHandler::namespaceVersion(const QString &namespaceName) c
     return ret;
 }
 
-int QHelpCollectionHandler::registerNamespace(const QString &nspace, const QString &fileName)
+qint64 QHelpCollectionHandler::registerNamespace(const QString &nspace, const QString &fileName)
 {
     const int errorValue = -1;
     if (!m_query)
@@ -1774,9 +1937,9 @@ int QHelpCollectionHandler::registerNamespace(const QString &nspace, const QStri
     m_query->prepare("INSERT INTO NamespaceTable VALUES(NULL, ?, ?)"_L1);
     m_query->bindValue(0, nspace);
     m_query->bindValue(1, fi.absoluteDir().relativeFilePath(fileName));
-    int namespaceId = errorValue;
+    qint64 namespaceId = errorValue;
     if (m_query->exec()) {
-        namespaceId = m_query->lastInsertId().toInt();
+        namespaceId = m_query->lastInsertId().toLongLong();
         m_query->clear();
     }
     if (namespaceId < 1) {
@@ -1786,7 +1949,7 @@ int QHelpCollectionHandler::registerNamespace(const QString &nspace, const QStri
     return namespaceId;
 }
 
-int QHelpCollectionHandler::registerVirtualFolder(const QString &folderName, int namespaceId)
+qint64 QHelpCollectionHandler::registerVirtualFolder(const QString &folderName, qint64 namespaceId)
 {
     if (!m_query)
         return false;
@@ -1795,21 +1958,23 @@ int QHelpCollectionHandler::registerVirtualFolder(const QString &folderName, int
     m_query->bindValue(0, namespaceId);
     m_query->bindValue(1, folderName);
 
-    int virtualId = -1;
+    qint64 virtualId = -1;
     if (m_query->exec()) {
-        virtualId = m_query->lastInsertId().toInt();
+        virtualId = m_query->lastInsertId().toLongLong();
         m_query->clear();
     }
     if (virtualId < 1) {
         emit error(tr("Cannot register virtual folder '%1'.").arg(folderName));
         return -1;
     }
-    if (registerComponent(folderName, namespaceId) < 0)
+    if (registerComponent(folderName, namespaceId) < 0) {
+        emit error(tr("Cannot register component '%1'.").arg(folderName));
         return -1;
+    }
     return virtualId;
 }
 
-int QHelpCollectionHandler::registerComponent(const QString &componentName, int namespaceId)
+qint64 QHelpCollectionHandler::registerComponent(const QString &componentName, qint64 namespaceId)
 {
     m_query->prepare("SELECT ComponentId FROM ComponentTable WHERE Name = ?"_L1);
     m_query->bindValue(0, componentName);
@@ -1828,7 +1993,7 @@ int QHelpCollectionHandler::registerComponent(const QString &componentName, int 
             return -1;
     }
 
-    const int componentId = m_query->value(0).toInt();
+    const qint64 componentId = m_query->value(0).toLongLong();
 
     m_query->prepare("INSERT INTO ComponentMapping VALUES(?, ?)"_L1);
     m_query->bindValue(0, componentId);
@@ -1839,7 +2004,7 @@ int QHelpCollectionHandler::registerComponent(const QString &componentName, int 
     return componentId;
 }
 
-bool QHelpCollectionHandler::registerVersion(const QString &version, int namespaceId)
+bool QHelpCollectionHandler::registerVersion(const QString &version, qint64 namespaceId)
 {
     if (!m_query)
         return false;
@@ -1862,7 +2027,7 @@ bool QHelpCollectionHandler::registerIndexAndNamespaceFilterTables(
     if (!m_query->next())
         return false;
 
-    const int nsId = m_query->value(0).toInt();
+    const qint64 nsId = m_query->value(0).toLongLong();
     const QString fileName = m_query->value(1).toString();
 
     m_query->prepare("SELECT Id, Name FROM FolderTable WHERE NamespaceId=?"_L1);
@@ -1871,8 +2036,13 @@ bool QHelpCollectionHandler::registerIndexAndNamespaceFilterTables(
     if (!m_query->next())
         return false;
 
-    const int vfId = m_query->value(0).toInt();
+    const qint64 vfId = m_query->value(0).toLongLong();
     const QString vfName = m_query->value(1).toString();
+
+    // Drop the index which may be left over for this documentation, e.g. when its time stamp
+    // was missing or broken, so that it isn't registered twice.
+    if (!unregisterIndexTable(nsId, vfId))
+        return false;
 
     const QString absFileName = absoluteDocPath(fileName);
     QHelpDBReader reader(absFileName, QHelpGlobal::uniquifyConnectionName(
@@ -1912,8 +2082,16 @@ void QHelpCollectionHandler::createVersionFilter(const QString &version)
 }
 
 bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable &indexTable,
-                                                int nsId, int vfId, const QString &fileName)
+                                                qint64 nsId, qint64 vfId, const QString &fileName)
 {
+    const auto fail = [this, &fileName] {
+        emit error(tr("Cannot register index tables of documentation %1.").arg(fileName));
+        return false;
+    };
+
+    if (!indexTable.valid)
+        return fail();
+
     Transaction transaction(m_connectionName);
 
     QMap<QString, QVariantList> filterAttributeToNewFileId;
@@ -1926,13 +2104,17 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
     fileNames.reserve(fileSize);
     fileTitles.reserve(fileSize);
 
-    if (!m_query->exec("SELECT MAX(FileId) FROM FileNameTable"_L1) || !m_query->next())
-        return false;
+    const std::optional<qint64> maxFileIdOpt
+            = readMaxId(m_query.get(), "FileNameTable"_L1, "FileId"_L1, fileSize);
+    if (!maxFileIdOpt)
+        return fail();
 
-    const int maxFileId = m_query->value(0).toInt();
-
+    const qint64 maxFileId = *maxFileIdOpt;
+    QVariantList fileIds;
+    fileIds.reserve(fileSize);
     int newFileId = 0;
     for (const QHelpDBReader::FileItem &item : indexTable.fileItems) {
+        fileIds.append(maxFileId + newFileId + 1);
         fileFolderIds.append(vfId);
         fileNames.append(item.name);
         fileTitles.append(item.title);
@@ -1942,12 +2124,13 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         ++newFileId;
     }
 
-    m_query->prepare("INSERT INTO FileNameTable VALUES(?, ?, NULL, ?)"_L1);
+    m_query->prepare("INSERT INTO FileNameTable VALUES(?, ?, ?, ?)"_L1);
     m_query->addBindValue(fileFolderIds);
     m_query->addBindValue(fileNames);
+    m_query->addBindValue(fileIds);
     m_query->addBindValue(fileTitles);
     if (!m_query->execBatch())
-        return false;
+        return fail();
 
     for (auto it = filterAttributeToNewFileId.cbegin(),
          end = filterAttributeToNewFileId.cend(); it != end; ++it) {
@@ -1955,9 +2138,9 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->prepare("SELECT Id From FilterAttributeTable WHERE Name = ?"_L1);
         m_query->bindValue(0, filterAttribute);
         if (!m_query->exec() || !m_query->next())
-            return false;
+            return fail();
 
-        const int attributeId = m_query->value(0).toInt();
+        const qint64 attributeId = m_query->value(0).toLongLong();
 
         QVariantList attributeIds;
         for (int i = 0; i < it.value().size(); i++)
@@ -1967,30 +2150,41 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->addBindValue(attributeIds);
         m_query->addBindValue(it.value());
         if (!m_query->execBatch())
-            return false;
+            return fail();
     }
 
     QMap<QString, QVariantList> filterAttributeToNewIndexId;
 
-    if (!m_query->exec("SELECT MAX(Id) FROM IndexTable"_L1) || !m_query->next())
-        return false;
-
-    const int maxIndexId = m_query->value(0).toInt();
-    int newIndexId = 0;
-
+    QVariantList indexIds;
     QVariantList indexNames;
     QVariantList indexIdentifiers;
     QVariantList indexNamespaceIds;
     QVariantList indexFileIds;
     QVariantList indexAnchors;
     const int indexSize = indexTable.indexItems.size();
+    indexIds.reserve(indexSize);
     indexNames.reserve(indexSize);
     indexIdentifiers.reserve(indexSize);
     indexNamespaceIds.reserve(indexSize);
     indexFileIds.reserve(indexSize);
     indexAnchors.reserve(indexSize);
 
+    const std::optional<qint64> maxIndexIdOpt
+            = readMaxId(m_query.get(), "IndexTable"_L1, "Id"_L1, indexSize);
+    if (!maxIndexIdOpt)
+        return fail();
+
+    const qint64 maxIndexId = *maxIndexIdOpt;
+    int newIndexId = 0;
     for (const QHelpDBReader::IndexItem &item : indexTable.indexItems) {
+        // The file id is an index into the fileItems of this documentation. Anything else
+        // would make the keyword point to a file of other documentation.
+        if (item.fileId < 0 || item.fileId >= fileSize) {
+            emit error(tr("Invalid file reference for keyword '%1' in '%2'.")
+                           .arg(item.name, fileName));
+            return false;
+        }
+        indexIds.append(maxIndexId + newIndexId + 1);
         indexNames.append(item.name);
         indexIdentifiers.append(item.identifier);
         indexNamespaceIds.append(nsId);
@@ -2002,14 +2196,15 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         ++newIndexId;
     }
 
-    m_query->prepare("INSERT INTO IndexTable VALUES(NULL, ?, ?, ?, ?, ?)"_L1);
+    m_query->prepare("INSERT INTO IndexTable VALUES(?, ?, ?, ?, ?, ?)"_L1);
+    m_query->addBindValue(indexIds);
     m_query->addBindValue(indexNames);
     m_query->addBindValue(indexIdentifiers);
     m_query->addBindValue(indexNamespaceIds);
     m_query->addBindValue(indexFileIds);
     m_query->addBindValue(indexAnchors);
     if (!m_query->execBatch())
-        return false;
+        return fail();
 
     for (auto it = filterAttributeToNewIndexId.cbegin(),
          end = filterAttributeToNewIndexId.cend(); it != end; ++it) {
@@ -2017,9 +2212,9 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->prepare("SELECT Id From FilterAttributeTable WHERE Name = ?"_L1);
         m_query->bindValue(0, filterAttribute);
         if (!m_query->exec() || !m_query->next())
-            return false;
+            return fail();
 
-        const int attributeId = m_query->value(0).toInt();
+        const qint64 attributeId = m_query->value(0).toLongLong();
 
         QVariantList attributeIds;
         for (int i = 0; i < it.value().size(); i++)
@@ -2029,24 +2224,28 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->addBindValue(attributeIds);
         m_query->addBindValue(it.value());
         if (!m_query->execBatch())
-            return false;
+            return fail();
     }
 
     QMap<QString, QVariantList> filterAttributeToNewContentsId;
 
+    QVariantList contentsIds;
     QVariantList contentsNsIds;
     QVariantList contentsData;
     const int contentsSize = indexTable.contentsItems.size();
+    contentsIds.reserve(contentsSize);
     contentsNsIds.reserve(contentsSize);
     contentsData.reserve(contentsSize);
 
-    if (!m_query->exec("SELECT MAX(Id) FROM ContentsTable"_L1) || !m_query->next())
-        return false;
+    const std::optional<qint64> maxContentsIdOpt
+            = readMaxId(m_query.get(), "ContentsTable"_L1, "Id"_L1, contentsSize);
+    if (!maxContentsIdOpt)
+        return fail();
 
-    const int maxContentsId = m_query->value(0).toInt();
-
+    const qint64 maxContentsId = *maxContentsIdOpt;
     int newContentsId = 0;
     for (const QHelpDBReader::ContentsItem &item : indexTable.contentsItems) {
+        contentsIds.append(maxContentsId + newContentsId + 1);
         contentsNsIds.append(nsId);
         contentsData.append(item.data);
 
@@ -2057,11 +2256,12 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         ++newContentsId;
     }
 
-    m_query->prepare("INSERT INTO ContentsTable VALUES(NULL, ?, ?)"_L1);
+    m_query->prepare("INSERT INTO ContentsTable VALUES(?, ?, ?)"_L1);
+    m_query->addBindValue(contentsIds);
     m_query->addBindValue(contentsNsIds);
     m_query->addBindValue(contentsData);
     if (!m_query->execBatch())
-        return false;
+        return fail();
 
     for (auto it = filterAttributeToNewContentsId.cbegin(),
          end = filterAttributeToNewContentsId.cend(); it != end; ++it) {
@@ -2069,9 +2269,9 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->prepare("SELECT Id From FilterAttributeTable WHERE Name = ?"_L1);
         m_query->bindValue(0, filterAttribute);
         if (!m_query->exec() || !m_query->next())
-            return false;
+            return fail();
 
-        const int attributeId = m_query->value(0).toInt();
+        const qint64 attributeId = m_query->value(0).toLongLong();
 
         QVariantList attributeIds;
         for (int i = 0; i < it.value().size(); i++)
@@ -2081,7 +2281,7 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->addBindValue(attributeIds);
         m_query->addBindValue(it.value());
         if (!m_query->execBatch())
-            return false;
+            return fail();
     }
 
     QVariantList filterNsIds;
@@ -2092,9 +2292,9 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
         m_query->prepare("SELECT Id From FilterAttributeTable WHERE Name = ?"_L1);
         m_query->bindValue(0, filterAttribute);
         if (!m_query->exec() || !m_query->next())
-            return false;
+            return fail();
 
-        filterAttributeIds.append(m_query->value(0).toInt());
+        filterAttributeIds.append(m_query->value(0).toLongLong());
     }
 
     m_query->prepare("INSERT INTO OptimizedFilterTable "
@@ -2102,7 +2302,7 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
     m_query->addBindValue(filterNsIds);
     m_query->addBindValue(filterAttributeIds);
     if (!m_query->execBatch())
-        return false;
+        return fail();
 
     m_query->prepare("INSERT INTO TimeStampTable "
                      "(NamespaceId, FolderId, FilePath, Size, TimeStamp) "
@@ -2122,13 +2322,14 @@ bool QHelpCollectionHandler::registerIndexTable(const QHelpDBReader::IndexTable 
     }
     m_query->addBindValue(lastModified);
     if (!m_query->exec())
-        return false;
+        return fail();
 
-    transaction.commit();
+    if (!transaction.commit())
+        return fail();
     return true;
 }
 
-bool QHelpCollectionHandler::unregisterIndexTable(int nsId, int vfId)
+bool QHelpCollectionHandler::unregisterIndexTable(qint64 nsId, qint64 vfId)
 {
     m_query->prepare("DELETE FROM IndexFilterTable WHERE IndexId IN "
                          "(SELECT Id FROM IndexTable WHERE NamespaceId = ?)"_L1);
@@ -2189,9 +2390,9 @@ bool QHelpCollectionHandler::unregisterIndexTable(int nsId, int vfId)
         return false;
 
     if (!m_query->next())
-        return false;
+        return true; // the component mapping is already removed
 
-    const int componentId = m_query->value(0).toInt();
+    const qint64 componentId = m_query->value(0).toLongLong();
 
     m_query->prepare("DELETE FROM ComponentMapping WHERE NamespaceId = ?"_L1);
     m_query->bindValue(0, nsId);

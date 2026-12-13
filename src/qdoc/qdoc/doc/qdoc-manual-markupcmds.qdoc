@@ -749,6 +749,18 @@
     \section1 \\code
 
     The \\code and \\endcode commands enclose a snippet of source code.
+    The \\code command accepts two kinds of optional arguments on the
+    same line as the command: a language in square brackets, and a list
+    of snippet parameters:
+
+    \code [text]
+    \code [language] parameters
+    \endcode
+
+    The language argument controls highlighting and linking, as
+    described in \l {Highlighting and autolinking}. The parameters are
+    strings that QDoc injects into the snippet, as described in
+    \l {Code snippet parameters}.
 
     \note The \l {c-command} {\\c} command can be used for short code
     fragments within a sentence. The \\code command is for longer code
@@ -756,9 +768,11 @@
     a html <pre> element, and parses the enclosed snippet, creating links
     to any known types in the code.
 
-    For documenting command-line instructions, shell scripts, or any
-    content that is not in a Qt language recognized by QDoc, use
-    \l {badcode-command}{\\badcode} instead.
+    QDoc highlights and creates links for C++ and QML code only. For
+    command-line instructions, shell scripts, or code in any other
+    language, use \c {\code [text]} to render the content as plain text.
+    Prefer \c {\code [text]} over the older
+    \l {badcode-command}{\\badcode} command for this purpose.
 
     When processing the \\code command, QDoc removes all indentation
     that is common for the verbatim code blocks within a \c{/}\c{*!}
@@ -804,9 +818,32 @@
     From version 6.11, a language can be specified as an optional
     case-insensitive argument on the same line as the \\code command.
     When specified, the language overrides the default language and any
-    other language-specific behavior described above. QDoc also defines
-    the \c text language so that blocks of code can be displayed
-    without any markup or highlighting.
+    other language-specific behavior described above. QDoc recognizes
+    the following language arguments:
+
+    \table
+    \header
+        \li Argument
+        \li Effect
+    \row
+        \li \c cpp, \c c
+        \li Highlights the snippet as C++ and creates links to known types.
+    \row
+        \li \c qml
+        \li Highlights the snippet as QML and creates links to known types.
+    \row
+        \li \c text
+        \li Renders the snippet as plain text, without highlighting or
+            links.
+    \row
+        \li A language listed in the \l {codelanguages-variable}
+            {codelanguages} configuration variable
+        \li Renders the snippet without highlighting or links, but records
+            the language in the generated HTML.
+    \endtable
+
+    For any other language argument, QDoc warns about an unrecognized
+    markup language and handles the snippet as if no language was given.
 
     For example:
 
@@ -822,11 +859,10 @@
     This can be useful when quoting a language that QDoc does not have
     the ability to mark up.
 
-    Alternatively, you can specify a language for a block of code that
-    QDoc doesn't recognize by including the language in the list held
-    by the \l {codelanguages-variable}{codelanguages} configuration
-    variable. This enables metadata to be included in generated HTML
-    that can be used by other tools to syntax highlight the code.
+    To let other tools highlight such code, add its language to the
+    \l {codelanguages-variable}{codelanguages} configuration variable
+    and pass that language to \\code instead of \c text. QDoc includes
+    the language as metadata in the generated HTML.
 
     \section2 Code snippet parameters
 
@@ -867,13 +903,17 @@
     Similar to \l {code-command}{\\code}, \\badcode and \\endcode commands
     enclose content that is rendered verbatim in a separate paragraph, but no
     parsing or automatic link creation is performed. Instead, the content is
-    treated as plain text.
+    treated as plain text, the same way as with \c {\code [text]}.
 
-    Substitute \\code with this command when documenting command-line
-    instructions, shell scripts or any other content that is not in a Qt
-    language, but should still be styled similarly to a \\code paragraph.
+    The \\badcode command predates the language argument of \\code. For
+    command-line instructions, shell scripts, or any other content that
+    QDoc can't highlight, use \c {\code [text]} instead.
 
-    Like \\code, \\badcode accepts also optional parameters.
+    Like \\code, \\badcode accepts optional
+    \l {Code snippet parameters}{snippet parameters}. Unlike \\code, it
+    doesn't accept a language argument: all text on the same line as
+    \\badcode is read as snippet parameters. To highlight a snippet as
+    C++ or QML, use \c {\code [cpp]} or \c {\code [qml]} instead.
 
     \target qml-command
     \section1 \\qml
@@ -1611,6 +1651,12 @@
 
                 \li \c {\l <QtGlobal>} - The subject of a \l {headerfile-command}
                 {\\headerfile} command.
+
+                \li \c {\l QWidget::geometry} - The signature of a property
+                defined for a QObject subclass.
+
+                \li \c {\l Item.height} - The signature of a property defined for
+                a QML type.
 
             \endlist
 
@@ -2786,33 +2832,25 @@
     \target cmakepackage-command
     \section1 \\cmakepackage
 
-    Use the \\cmakepackage command to add CMake package information to classes
-    and namespaces. This information will then appear in a table at the top of
-    the class or namespace documentation page. For example:
+    Use the \\cmakepackage command in a \\module comment to set the package name
+    for the module's CMake usage information. For example:
 
     \badcode *
     /*!
-        \namespace Foo
-        \inheaderfile Bar
+        \module Foo
         \cmakepackage Baz
-        \brief A namespace.
-
-        ...
     \1/
     \endcode
 
-    QDoc will output this as
+    QDoc includes these commands in the module's requisites:
 
-    \quotation
-        \raw HTML
-            <h1 class="title">Foo Namespace</h1>
-            <p>A namespace. <a>More...</a></p>
-            <div class="table"><table class="alignedsummary">
-            <tr><td class="memItemLeft rightAlign topAlign"> Header:</td><td class="memItemRight bottomAlign"> <span class="preprocessor">#include &lt;Bar&gt;</span></td></tr>
-            <tr><td class="memItemLeft rightAlign topAlign"> CMake:</td><td class="memItemRight bottomAlign"> find_package(Baz REQUIRED)<br/>target_link_libraries(mytarget PRIVATE Baz::Baz)</td></tr>
-            </table></div>
-        \endraw
-    \endquotation
+    \code [text]
+    find_package(Baz REQUIRED)
+    target_link_libraries(mytarget PRIVATE Baz::Baz)
+    \endcode
+
+    When no component or target item is specified, QDoc uses the package name
+    for both parts of the target name.
 
     \e{See also} \l{module-command}{\\module} and
     \l{cmakecomponent}{\\cmakecomponent}}
@@ -2820,33 +2858,25 @@
     \target cmakecomponent-command
     \section1 \\cmakecomponent
 
-    Use the \\cmakecomponent command to add CMake component information to classes
-    and namespaces. This information will then appear in a table at the top of
-    the class or namespace documentation page. For example:
+    Use the \\cmakecomponent command in a \\module comment to set the CMake
+    component used to find and link the module. For example:
 
     \badcode *
     /*!
-        \namespace Foo
-        \inheaderfile Bar
+        \module Foo
         \cmakecomponent Baz
-        \brief A namespace.
-
-        ...
     \1/
     \endcode
 
-    QDoc will output this as
+    QDoc uses \c{Qt6} as the package name when no \\cmakepackage is specified:
 
-    \quotation
-        \raw HTML
-            <h1 class="title">Foo Namespace</h1>
-            <p>A namespace. <a>More...</a></p>
-            <div class="table"><table class="alignedsummary">
-            <tr><td class="memItemLeft rightAlign topAlign"> Header:</td><td class="memItemRight bottomAlign"> <span class="preprocessor">#include &lt;Bar&gt;</span></td></tr>
-            <tr><td class="memItemLeft rightAlign topAlign"> CMake:</td><td class="memItemRight bottomAlign"> find_package(Qt6 REQUIRED COMPONENTS Baz)<br/>target_link_libraries(mytarget PRIVATE Qt6::Baz)</td></tr>
-            </table></div>
-        \endraw
-    \endquotation
+    \code [text]
+    find_package(Qt6 REQUIRED COMPONENTS Baz)
+    target_link_libraries(mytarget PRIVATE Qt6::Baz)
+    \endcode
+
+    Specify \\cmakepackage as well if the component belongs to a different
+    package.
 
     \e{See also} \l{module-command}{\\module} and
     \l{cmakepackage}{\\cmakepackage}}
@@ -2854,36 +2884,25 @@
     \target cmaketargetitem-command
     \section1 \\cmaketargetitem
 
-    Use the \\cmaketargetitem command to override the \e {item} part of the
-    CMake \c{target_link_libraries} information that's added to classes and
-    namespaces. The command must be used in conjunction with the
-    \l{module-command}{\\module} and \l{cmakecomponent}{\\cmakecomponent}
-    commands. For example:
+    Use the \\cmaketargetitem command in a \\module comment to override the
+    target passed to \c{target_link_libraries}. Set a CMake package or
+    component as well, so QDoc can generate the CMake requisites. For example:
 
     \badcode *
     /*!
-        \namespace Foo
-        \inheaderfile Bar
+        \module Foo
         \cmakecomponent Baz
         \cmaketargetitem Qt6::BazPrivate
-        \brief A namespace.
-
-        ...
     \1/
     \endcode
 
-    QDoc will output this as
+    The package lookup stays the same, but QDoc uses the specified target
+    instead of \c{Qt6::Baz}:
 
-    \quotation
-        \raw HTML
-            <h1 class="title">Foo Namespace</h1>
-            <p>A namespace. <a>More...</a></p>
-            <div class="table"><table class="alignedsummary">
-            <tr><td class="memItemLeft rightAlign topAlign"> Header:</td><td class="memItemRight bottomAlign"> <span class="preprocessor">#include &lt;Bar&gt;</span></td></tr>
-            <tr><td class="memItemLeft rightAlign topAlign"> CMake:</td><td class="memItemRight bottomAlign"> find_package(Qt6 REQUIRED COMPONENTS Baz)<br/>target_link_libraries(mytarget PRIVATE Qt6::BazPrivate)</td></tr>
-            </table></div>
-        \endraw
-    \endquotation
+    \code [text]
+    find_package(Qt6 REQUIRED COMPONENTS Baz)
+    target_link_libraries(mytarget PRIVATE Qt6::BazPrivate)
+    \endcode
 
     \e{See also} \l{module-command}{\\module} and
     \l{cmakecomponent}{\\cmakecomponent}}
@@ -2892,43 +2911,43 @@
     \target qtcmakepackage-command
     \section1 \\qtcmakepackage
 
-    Use the \\qtcmakepackage command to add CMake package information to classes
-    and namespaces. This information will then appear in a table at the top of
-    the class or namespace documentation page. For example:
+    Use the \\qtcmakepackage command in a \\module comment to set a component of
+    the default Qt package. It is equivalent to \\cmakecomponent for this
+    purpose. For example:
 
     \badcode *
     /*!
-        \namespace Foo
-        \inheaderfile Bar
+        \module Foo
         \qtcmakepackage Baz
-        \brief A namespace.
-
-        ...
     \1/
     \endcode
 
-    QDoc will output this as
+    QDoc uses the Qt package and generates both the lookup and link commands:
 
-    \quotation
-        \raw HTML
-            <h1 class="title">Foo Namespace</h1>
-            <p>A namespace. <a>More...</a></p>
-            <div class="table"><table class="alignedsummary">
-            <tr><td class="memItemLeft rightAlign topAlign"> Header:</td><td class="memItemRight bottomAlign"> <span class="preprocessor">#include &lt;Bar&gt;</span></td></tr>
-            <tr><td class="memItemLeft rightAlign topAlign"> CMake:</td><td class="memItemRight bottomAlign"> find_package(Qt6 REQUIRED COMPONENTS Baz)</td></tr>
-            </table></div>
-        \endraw
-    \endquotation
+    \code [text]
+    find_package(Qt6 REQUIRED COMPONENTS Baz)
+    target_link_libraries(mytarget PRIVATE Qt6::Baz)
+    \endcode
 
 
     \target qtcmaketargetitem-command
     \section1 \\qtcmaketargetitem
 
-    Use the \\qtcmaketargetitem command to override the \e {item} part of the
-    CMake \c{target_link_libraries} information that's added to classes and
-    namespaces. The command must be used in conjunction with the
-    \l{module-command}{\\module} and \l{qtcmakepackage}{\\qtcmakepackage}
-    commands.
+    Use the \\qtcmaketargetitem command in a \\module comment to override the
+    target used by \c{target_link_libraries} within the Qt package. Unlike
+    \\cmaketargetitem, its argument is the target name without the \c{Qt6::}
+    prefix. Set a CMake package or component as well. For example:
+
+    \code [text] *
+    /\1!
+        \module Foo
+        \qtcmakepackage Baz
+        \qtcmaketargetitem BazPrivate
+    \1/
+    \endcode
+
+    QDoc generates \c{find_package(Qt6 REQUIRED COMPONENTS Baz)} and links
+    against \c{Qt6::BazPrivate}.
 
     \e{See also} \l{module-command}{\\module} and
     \l{qtcmakepackage}{\\qtcmakepackage}}
@@ -3536,11 +3555,9 @@
     The \\raw command and the corresponding
     \\endraw command delimit a block of raw mark-up language code.
 
-    \warning Avoid using this command if possible. If you are trying to
-    generate special table or list behavior, try to get the behavior you want
-    using the \l {span-command} {\\span} and \l {div-command} {\\div}
-    commands in your \l {table-command} {\\table} or \l {list-command}
-    {\\list}.
+    \warning Avoid using this command for new documentation. Use QDoc commands
+    such as \\table and \\list for content whenever possible. Raw HTML ties
+    the content to one output format and can bypass normal escaping.
 
     The command takes an argument specifying the code's format.
 
@@ -3550,8 +3567,8 @@
     For example, "\\raw HTML" will only generate code when QDoc
     generates HTML documentation.
 
-    \note You can often achieve the intended purpose by using QDoc commands,
-    while reducing the chance of mistakes or content becoming unmaintained.
+    Existing documentation may still use this command for format-specific
+    markup. When changing such documentation, prefer portable QDoc markup.
 
     \target sincelist-command
     \section1 \\sincelist

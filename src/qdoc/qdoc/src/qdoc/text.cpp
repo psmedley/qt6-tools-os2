@@ -47,34 +47,15 @@ Text &Text::operator<<(const QString &string)
 
 Text &Text::operator<<(const Atom &atom)
 {
-    if (atom.count() < 2) {
-        if (m_first == nullptr) {
-            m_first = new Atom(atom.type(), atom.string());
-            m_last = m_first;
-        } else
-            m_last = new Atom(m_last, atom.type(), atom.string());
-    } else {
-        if (m_first == nullptr) {
-            m_first = new Atom(atom.type(), atom.string(), atom.string(1));
-            m_last = m_first;
-        } else
-            m_last = new Atom(m_last, atom.type(), atom.string(), atom.string(1));
-    }
-    return *this;
-}
+    Atom *copy = atom.clone();
 
-/*!
-  Special output operator for LinkAtom. It makes a copy of
-  the LinkAtom \a atom and connects the cop;y to the list
-  in this Text.
- */
-Text &Text::operator<<(const LinkAtom &atom)
-{
     if (m_first == nullptr) {
-        m_first = new LinkAtom(atom);
-        m_last = m_first;
-    } else
-        m_last = new LinkAtom(m_last, atom);
+        m_first = copy;
+    } else {
+        m_last->setNext(copy);
+    }
+
+    m_last = copy;
     return *this;
 }
 
